@@ -68,7 +68,9 @@ namespace ConfigurationManager
                     }
 
                     var detected = GetPluginConfig(plugin).ToList();
-                    detected.RemoveAll(x => x == null || x.Browsable == false || x.PluginInfo == null);
+                    // Author-hidden entries can become visible while the window is open.
+                    // Keep them in the collection and apply Browsable in the view filter.
+                    detected.RemoveAll(x => x == null || x.PluginInfo == null);
 
                     if (detected.Count == 0)
                         modsWithoutSettings.Add(pluginName);

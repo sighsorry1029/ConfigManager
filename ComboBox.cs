@@ -16,6 +16,7 @@ namespace ConfigurationManager.Utilities
         private static bool forceToUnShow;
         private static int useControlID = -1;
         private static bool isShown;
+        private static ComboBox currentDropdownOwner;
 
         private readonly GUIStyle boxStyle;
         private readonly GUIStyle buttonStyleDefault;
@@ -122,6 +123,7 @@ namespace ConfigurationManager.Utilities
                 if (currentMousePosition != Vector2.zero && outerRectScreen.Contains(GUIUtility.GUIToScreenPoint(currentMousePosition)))
                     done = false;
 
+                currentDropdownOwner = this;
                 CurrentDropdownDrawer = () =>
                 {
                     var enabled = GUI.enabled;
@@ -157,6 +159,17 @@ namespace ConfigurationManager.Utilities
         }
 
         private Vector2 _scrollPosition = Vector2.zero;
+
+        internal void Close()
+        {
+            isClickedComboButton = false;
+            if (!ReferenceEquals(currentDropdownOwner, this)) return;
+            currentDropdownOwner = null;
+            CurrentDropdownDrawer = null;
+            isShown = false;
+            forceToUnShow = false;
+            useControlID = -1;
+        }
 
         public static Action CurrentDropdownDrawer { get; set; }
     }

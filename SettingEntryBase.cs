@@ -130,9 +130,44 @@ namespace ConfigurationManager
         /// </summary>
         public void Set(object newVal)
         {
-            if (ReadOnly != true)
+            RefreshDynamicAttributes();
+            if (ReadOnly != true && Browsable != false)
                 SetValue(newVal);
         }
+
+        private int _attributesDisplayFrame = int.MinValue;
+        private bool _visibilityChanged;
+
+        internal virtual bool RefreshDynamicAttributes() => false;
+        internal virtual bool HaveAttributeSourcesChanged() => false;
+
+        internal bool RefreshDisplayAttributes(int frame)
+        {
+            if (_attributesDisplayFrame == frame && !HaveAttributeSourcesChanged()) return false;
+            _attributesDisplayFrame = frame;
+            return RefreshDynamicAttributes();
+        }
+
+        // A write can refresh these flags before the next display pass. Keep the
+        // visibility change until the window schedules its filtered-list rebuild.
+        internal bool ConsumeVisibilityChange()
+        {
+            bool changed = _visibilityChanged;
+            _visibilityChanged = false;
+            return changed;
+        }
+
+        protected bool ApplyDynamicAttributes(bool? browsable, bool? readOnly)
+        {
+            bool changed = Browsable != browsable || ReadOnly != readOnly;
+            if (Browsable != browsable) _visibilityChanged = true;
+            Browsable = browsable;
+            ReadOnly = readOnly;
+            return changed;
+        }
+
+        internal virtual void TrackAttributeValue(string name, object source, MemberInfo member,
+            object value, bool readFailed = false) { }
 
         /// <summary>
         /// Implementation of <see cref="Set"/>
@@ -157,7 +192,13 @@ namespace ConfigurationManager
         {
             PluginInstance = pluginInstance;
             PluginInfo = pluginInstance?.Info?.Metadata;
+            ReadAttributeTags(attribs, dynamicOnly: false);
+        }
 
+        // Rebinding live flags uses the same ordering and tag contract as collection,
+        // without rereading unrelated getters or changing the current drawer/layout.
+        internal void ReadAttributeTags(object[] attribs, bool dynamicOnly)
+        {
             if (attribs == null || attribs.Length == 0) return;
 
             foreach (var attrib in attribs)
@@ -167,34 +208,45 @@ namespace ConfigurationManager
                     case null: break;
 
                     case DisplayNameAttribute da:
-                        DispName = da.DisplayName;
+                        if (!dynamicOnly) DispName = da.DisplayName;
                         break;
                     case CategoryAttribute ca:
-                        Category = ca.Category;
+                        if (!dynamicOnly) Category = ca.Category;
                         break;
                     case DescriptionAttribute de:
-                        Description = de.Description;
+                        if (!dynamicOnly) Description = de.Description;
                         break;
                     case DefaultValueAttribute def:
-                        DefaultValue = def.Value;
+                        if (!dynamicOnly) DefaultValue = def.Value;
                         break;
                     case ReadOnlyAttribute ro:
-                        ReadOnly = ro.IsReadOnly;
+                        if (!dynamicOnly) ReadOnly = ro.IsReadOnly;
+                        TrackAttributeValue(nameof(ReadOnly), null, null, ro.IsReadOnly);
                         break;
                     case BrowsableAttribute bro:
-                        Browsable = bro.Browsable;
+                        if (!dynamicOnly) Browsable = bro.Browsable;
+                        TrackAttributeValue(nameof(Browsable), null, null, bro.Browsable);
                         break;
 
                     case Action<SettingEntryBase> newCustomDraw:
-                        CustomDrawer = _ => newCustomDraw(this);
+                        if (!dynamicOnly) CustomDrawer = _ => newCustomDraw(this);
                         break;
                     case string str:
                         switch (str)
                         {
-                            case "ReadOnly": ReadOnly = true; break;
-                            case "Browsable": Browsable = true; break;
-                            case "Unbrowsable": case "Hidden": Browsable = false; break;
-                            case "Advanced": IsAdvanced = true; break;
+                            case "ReadOnly":
+                                if (!dynamicOnly) ReadOnly = true;
+                                TrackAttributeValue(nameof(ReadOnly), null, null, true);
+                                break;
+                            case "Browsable":
+                                if (!dynamicOnly) Browsable = true;
+                                TrackAttributeValue(nameof(Browsable), null, null, true);
+                                break;
+                            case "Unbrowsable": case "Hidden":
+                                if (!dynamicOnly) Browsable = false;
+                                TrackAttributeValue(nameof(Browsable), null, null, false);
+                                break;
+                            case "Advanced": if (!dynamicOnly) IsAdvanced = true; break;
                         }
                         break;
 
@@ -207,14 +259,17 @@ namespace ConfigurationManager
                             var otherProperties = attrType.GetProperties(BindingFlags.Instance | BindingFlags.Public);
                             foreach (var propertyPair in MyProperties.Join(otherProperties, my => my.Name, other => other.Name, (my, other) => new { my, other }))
                             {
+                                if (dynamicOnly && propertyPair.my.Name != nameof(Browsable) && propertyPair.my.Name != nameof(ReadOnly)) continue;
                                 try
                                 {
                                     var val = propertyPair.other.GetValue(attrib);
-                                    if (val != null)
+                                    if (!dynamicOnly && val != null)
                                         propertyPair.my.SetValue(this, val);
+                                    TrackAttributeValue(propertyPair.my.Name, attrib, propertyPair.other, val);
                                 }
                                 catch (Exception ex)
                                 {
+                                    TrackAttributeValue(propertyPair.my.Name, attrib, propertyPair.other, null, readFailed: true);
                                     ConfigurationManager.LogInfo($"Failed to copy value {propertyPair.my.Name} from provided tag object {attrType.FullName} - " + ex.Message);
                                 }
                             }
@@ -222,14 +277,17 @@ namespace ConfigurationManager
                             var otherFields = attrType.GetFields(BindingFlags.Instance | BindingFlags.Public);
                             foreach (var fieldPair in MyProperties.Join(otherFields, my => my.Name, other => other.Name, (my, other) => new { my, other }))
                             {
+                                if (dynamicOnly && fieldPair.my.Name != nameof(Browsable) && fieldPair.my.Name != nameof(ReadOnly)) continue;
                                 try
                                 {
                                     var val = fieldPair.other.GetValue(attrib);
-                                    if (val != null)
+                                    if (!dynamicOnly && val != null)
                                         fieldPair.my.SetValue(this, val);
+                                    TrackAttributeValue(fieldPair.my.Name, attrib, fieldPair.other, val);
                                 }
                                 catch (Exception ex)
                                 {
+                                    TrackAttributeValue(fieldPair.my.Name, attrib, fieldPair.other, null, readFailed: true);
                                     ConfigurationManager.LogInfo($"Failed to copy value {fieldPair.my.Name} from provided tag object {attrType.FullName} - " + ex.Message);
                                 }
                             }

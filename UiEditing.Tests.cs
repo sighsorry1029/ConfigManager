@@ -70,6 +70,18 @@ namespace ConfigurationManager.Tests
             Case("cancel, cache clear and dialog close discard active shortcut captures", CaptureControllerCancellation, failures, ref passed);
             Case("starting a built-in key recorder replaces the other window's key recorder", CaptureBuiltInExclusivity, failures, ref passed);
             Case("capture owner changes and built-in cancellation preserve custom recording state", CaptureCustomOwnership, failures, ref passed);
+            Case("a real master switch updates existing visibility and read-only tags", DynamicMasterSwitch, failures, ref passed);
+            Case("dynamic tags preserve source precedence and nullable fallback", DynamicAttributePrecedence, failures, ref passed);
+            Case("dynamic getter failures retain locks and allow independent recovery", DynamicAttributeFailures, failures, ref passed);
+            Case("display caching never skips write guards or loses visibility changes", DynamicAttributeFrameCache, failures, ref passed);
+            Case("description replacement follows new tags at display and write boundaries", DynamicDescriptionReplacement, failures, ref passed);
+            Case("in-place tag replacement preserves order and detects removal and insertion", DynamicTagArrayReplacement, failures, ref passed);
+            Case("replacement getters fail safely without refreshing unrelated metadata", DynamicReplacementScope, failures, ref passed);
+            Case("replacement locks and hiding cancel editor and capture drafts", DynamicReplacementEditing, failures, ref passed);
+            Case("bounded polling retains hidden entries and defers structural filtering", DynamicManagerFiltering, failures, ref passed);
+            Case("dynamic lock and hide transitions discard editor drafts and captures", DynamicEditorTransitions, failures, ref passed);
+            Case("dynamic state changes block stale main-window capture and buffered edits", DynamicMainWindowGuards, failures, ref passed);
+            Case("canceling a setting closes only the popup owned by that setting", DynamicPopupOwnership, failures, ref passed);
             foreach (bool automaticSave in new[] { true, false })
             {
                 Case("window config batch persists completed values and restores SaveOnConfigSet=" + automaticSave,
@@ -85,6 +97,632 @@ namespace ConfigurationManager.Tests
             Case("range submission uses real ConfigEntry guards and avoids duplicate callbacks", RangeWriteGuards, failures, ref passed);
             Case("range close detaches pending values before reentrant setting callbacks", RangeReentrantSubmission, failures, ref passed);
             Console.WriteLine("UiEditing: " + passed + " cases passed");
+        }
+
+        // Separate consumer-defined types exercise the existing name-based tag contract.
+        private static class DynamicFieldTags
+        {
+            public sealed class ConfigurationManagerAttributes
+            {
+                public bool? Browsable;
+                public bool? ReadOnly;
+            }
+        }
+
+        private static class DynamicPropertyTags
+        {
+            public sealed class ConfigurationManagerAttributes
+            {
+                public bool? Visible;
+                public bool? Locked;
+                public bool ThrowReadOnly;
+                public int Reads;
+                public bool? Browsable { get { Reads++; return Visible; } }
+                public bool? ReadOnly
+                {
+                    get
+                    {
+                        Reads++;
+                        if (ThrowReadOnly) throw new InvalidOperationException("intentional dynamic tag failure");
+                        return Locked;
+                    }
+                }
+            }
+        }
+
+        private static class DynamicBooleanTags
+        {
+            public sealed class ConfigurationManagerAttributes
+            {
+                public bool Browsable = true;
+                public bool ReadOnly { get; set; }
+            }
+        }
+
+        private static class DynamicMetadataTags
+        {
+            public sealed class ConfigurationManagerAttributes
+            {
+                public bool? Browsable;
+                public bool? ReadOnly;
+                public string DispName;
+                private string category;
+                public int CategoryReads;
+                public string Category { get { CategoryReads++; return category; } set { category = value; } }
+                public object CustomDrawer;
+            }
+        }
+
+        private static object BindTagged(object config, string key, Type type, object defaultValue, params object[] tags)
+        {
+            object description = Activator.CreateInstance(_configType.Assembly.GetType("BepInEx.Configuration.ConfigDescription", true),
+                "Dynamic attribute test", null, tags);
+            return _bindString.GetGenericMethodDefinition().MakeGenericMethod(type).Invoke(config,
+                new[] { Activator.CreateInstance(_definitionType, "Dynamic", key), defaultValue, description });
+        }
+
+        private static object WrapConfig(object entry)
+            => Activator.CreateInstance(_assembly.GetType("ConfigurationManager.ConfigSettingEntry", true), entry, null);
+        private static object DynamicCall(object setting, string method, params object[] arguments)
+            => setting.GetType().GetMethod(method, Instance).Invoke(setting, arguments);
+        private static bool? AttributeFlag(object setting, string name)
+            => (bool?)setting.GetType().GetProperty(name, Instance).GetValue(setting);
+        private static object EntryValue(object entry) => entry.GetType().GetProperty("Value").GetValue(entry);
+        private static void EntryValue(object entry, object value) => entry.GetType().GetProperty("Value").SetValue(entry, value);
+
+        private static object EntryDescription(object entry) => entry.GetType().GetProperty("Description").GetValue(entry);
+        private static object[] EntryTags(object entry)
+            => (object[])EntryDescription(entry).GetType().GetProperty("Tags").GetValue(EntryDescription(entry));
+        private static void ReplaceDescription(object entry, params object[] tags)
+        {
+            object previous = EntryDescription(entry);
+            object description = Activator.CreateInstance(previous.GetType(), "Replacement description",
+                previous.GetType().GetProperty("AcceptableValues").GetValue(previous), tags);
+            entry.GetType().BaseType.GetField("<Description>k__BackingField", Instance).SetValue(entry, description);
+        }
+
+        private static void DynamicMasterSwitch()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "dynamic-master.cfg"));
+            object master = BindTagged(config, "Enabled", typeof(bool), false);
+            var hiddenTag = new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = false };
+            var lockedTag = new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = true };
+            object hiddenEntry = BindTagged(config, "Hidden child", typeof(int), 10, hiddenTag);
+            object lockedEntry = BindTagged(config, "Locked child", typeof(int), 10, lockedTag);
+            object hidden = WrapConfig(hiddenEntry);
+            object locked = WrapConfig(lockedEntry);
+            EventHandler switchChanged = (_, __) =>
+            {
+                bool enabled = (bool)EntryValue(master);
+                hiddenTag.Browsable = enabled;
+                lockedTag.ReadOnly = !enabled;
+            };
+            master.GetType().GetEvent("SettingChanged").AddEventHandler(master, switchChanged);
+            int writes = 0;
+            EventHandler childChanged = (_, __) => writes++;
+            foreach (object entry in new[] { hiddenEntry, lockedEntry })
+                entry.GetType().GetEvent("SettingChanged").AddEventHandler(entry, childChanged);
+            try
+            {
+                Check(AttributeFlag(hidden, "Browsable") == false && AttributeFlag(locked, "ReadOnly") == true,
+                    "initial off state hides one setting and locks the other");
+                EntryValue(master, true);
+                Check((bool)DynamicCall(hidden, "RefreshDynamicAttributes") && (bool)DynamicCall(locked, "RefreshDynamicAttributes"),
+                    "changing a real config switch updates the same consumer tag objects without recollection");
+                Check(AttributeFlag(hidden, "Browsable") == true && AttributeFlag(locked, "ReadOnly") == false,
+                    "both child settings become usable while their wrappers remain unchanged");
+                DynamicCall(hidden, "Set", 20);
+                DynamicCall(locked, "Set", 20);
+                Check(writes == 2, "each allowed change reaches the original config entry once");
+                EntryValue(master, false);
+                DynamicCall(hidden, "Set", 30);
+                DynamicCall(locked, "Set", 30);
+                DynamicCall(locked, "Set", 10); // The Reset button uses this same setter boundary.
+                Check(writes == 2 && (int)EntryValue(hiddenEntry) == 20 && (int)EntryValue(lockedEntry) == 20,
+                    "fresh visibility/read-only checks reject queued edits and reset before any UI refresh");
+                EntryValue(master, true);
+                DynamicCall(hidden, "Set", 10);
+                DynamicCall(locked, "Set", 10);
+                Check(writes == 4 && (int)EntryValue(hiddenEntry) == 10 && (int)EntryValue(lockedEntry) == 10,
+                    "write-boundary refresh also releases stale locks when the owner enables the settings again");
+            }
+            finally
+            {
+                master.GetType().GetEvent("SettingChanged").RemoveEventHandler(master, switchChanged);
+                foreach (object entry in new[] { hiddenEntry, lockedEntry })
+                    entry.GetType().GetEvent("SettingChanged").RemoveEventHandler(entry, childChanged);
+            }
+        }
+
+        private static void DynamicAttributePrecedence()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "dynamic-precedence.cfg"));
+            var tag = new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false };
+            object setting = WrapConfig(BindTagged(config, "Nullable fallback", typeof(int), 10,
+                new System.ComponentModel.BrowsableAttribute(false), new System.ComponentModel.ReadOnlyAttribute(true), tag));
+            Check(AttributeFlag(setting, "Browsable") == true && AttributeFlag(setting, "ReadOnly") == false,
+                "later dynamic values override earlier static flags");
+            tag.Browsable = null;
+            tag.ReadOnly = null;
+            DynamicCall(setting, "RefreshDynamicAttributes");
+            Check(AttributeFlag(setting, "Browsable") == false && AttributeFlag(setting, "ReadOnly") == true,
+                "null withdraws the dynamic override and restores the earlier flag instead of retaining stale values");
+
+            object staticLast = WrapConfig(BindTagged(config, "Static last", typeof(int), 10, tag, "Hidden", "ReadOnly"));
+            tag.Browsable = true;
+            tag.ReadOnly = false;
+            DynamicCall(staticLast, "RefreshDynamicAttributes");
+            Check(AttributeFlag(staticLast, "Browsable") == false && AttributeFlag(staticLast, "ReadOnly") == true,
+                "refresh does not let an earlier dynamic source bypass a later static tag");
+
+            var later = new DynamicPropertyTags.ConfigurationManagerAttributes { Visible = false, Locked = true };
+            object multiple = WrapConfig(BindTagged(config, "Multiple sources", typeof(int), 10, tag, later));
+            Check(AttributeFlag(multiple, "Browsable") == false && AttributeFlag(multiple, "ReadOnly") == true,
+                "a property-based consumer tag can override an earlier field-based tag");
+            later.Visible = null;
+            later.Locked = null;
+            DynamicCall(multiple, "RefreshDynamicAttributes");
+            Check(AttributeFlag(multiple, "Browsable") == true && AttributeFlag(multiple, "ReadOnly") == false,
+                "multiple dynamic sources restore the earlier current value on null");
+
+            var booleanTag = new DynamicBooleanTags.ConfigurationManagerAttributes();
+            object booleanSetting = WrapConfig(BindTagged(config, "Boolean sources", typeof(int), 10, booleanTag));
+            booleanTag.Browsable = false;
+            booleanTag.ReadOnly = true;
+            DynamicCall(booleanSetting, "RefreshDynamicAttributes");
+            Check(AttributeFlag(booleanSetting, "Browsable") == false && AttributeFlag(booleanSetting, "ReadOnly") == true,
+                "non-nullable boolean fields and getters use the same dynamic contract");
+
+            object plain = WrapConfig(BindTagged(config, "No tags", typeof(int), 10));
+            Check(!(bool)plain.GetType().GetProperty("HasDynamicAttributes", Instance).GetValue(plain) &&
+                !(bool)DynamicCall(plain, "RefreshDynamicAttributes"), "untagged settings have no dynamic work");
+        }
+
+        private static void DynamicAttributeFailures()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "dynamic-errors.cfg"));
+            var tag = new DynamicPropertyTags.ConfigurationManagerAttributes { Visible = true, Locked = true };
+            object entry = BindTagged(config, "Child", typeof(int), 10, tag);
+            object setting = WrapConfig(entry);
+            tag.ThrowReadOnly = true;
+            tag.Locked = false;
+            tag.Visible = false;
+            DynamicCall(setting, "RefreshDynamicAttributes");
+            Check(AttributeFlag(setting, "ReadOnly") == true && AttributeFlag(setting, "Browsable") == false,
+                "a failing read-only getter retains its last lock while the independent visibility getter still updates");
+            tag.Visible = true;
+            DynamicCall(setting, "Set", 20);
+            DynamicCall(setting, "Set", 30);
+            Check((int)EntryValue(entry) == 10 && AttributeFlag(setting, "ReadOnly") == true,
+                "repeated getter failures never silently unlock the existing setting");
+            tag.ThrowReadOnly = false;
+            DynamicCall(setting, "Set", 40);
+            Check((int)EntryValue(entry) == 40 && AttributeFlag(setting, "ReadOnly") == false,
+                "a recovered getter can unlock and update the setting without recollection");
+
+            var initialFailure = new DynamicPropertyTags.ConfigurationManagerAttributes
+                { Visible = true, Locked = false, ThrowReadOnly = true };
+            object initialEntry = BindTagged(config, "Initially failing child", typeof(int), 10, initialFailure);
+            object initialSetting = WrapConfig(initialEntry);
+            Check(AttributeFlag(initialSetting, "ReadOnly") == true,
+                "an initially failing lock getter cannot invent a permissive initial state");
+            DynamicCall(initialSetting, "Set", 20);
+            Check((int)EntryValue(initialEntry) == 10, "initial getter failure blocks writes before any successful lock read");
+            initialFailure.ThrowReadOnly = false;
+            DynamicCall(initialSetting, "Set", 20);
+            Check((int)EntryValue(initialEntry) == 20 && AttributeFlag(initialSetting, "ReadOnly") == false,
+                "the initial safe lock recovers once the source getter succeeds");
+        }
+
+        private static void DynamicAttributeFrameCache()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "dynamic-frame.cfg"));
+            var tag = new DynamicPropertyTags.ConfigurationManagerAttributes { Visible = true, Locked = false };
+            object entry = BindTagged(config, "Child", typeof(int), 10, tag);
+            object setting = WrapConfig(entry);
+            DynamicCall(setting, "RefreshDisplayAttributes", 12);
+            int sampledReads = tag.Reads;
+            DynamicCall(setting, "RefreshDisplayAttributes", 12);
+            Check(tag.Reads == sampledReads, "repeated Layout/Repaint sampling in one frame does not invoke getters again");
+            DynamicCall(setting, "ConsumeVisibilityChange");
+            tag.Visible = false;
+            tag.Locked = true;
+            DynamicCall(setting, "Set", 20);
+            Check(tag.Reads > sampledReads && (int)EntryValue(entry) == 10,
+                "writes refresh immediately even when that frame already displayed the entry");
+            DynamicCall(setting, "RefreshDisplayAttributes", 13);
+            Check((bool)DynamicCall(setting, "ConsumeVisibilityChange") && !(bool)DynamicCall(setting, "ConsumeVisibilityChange"),
+                "a write-time visibility change remains latched until the filtering owner consumes it once");
+        }
+
+        private static void DynamicDescriptionReplacement()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "replacement-description.cfg"));
+            var oldTag = new DynamicPropertyTags.ConfigurationManagerAttributes { Visible = true, Locked = false };
+            object entry = BindTagged(config, "Child", typeof(int), 10, oldTag);
+            object setting = WrapConfig(entry);
+            object originalDescription = EntryDescription(entry);
+            DynamicCall(setting, "RefreshDisplayAttributes", 10);
+            int oldReads = oldTag.Reads;
+            var currentTag = new DynamicPropertyTags.ConfigurationManagerAttributes { Visible = false, Locked = true };
+            ReplaceDescription(entry, currentTag);
+            DynamicCall(setting, "RefreshDisplayAttributes", 10);
+            Check(AttributeFlag(setting, "Browsable") == false && AttributeFlag(setting, "ReadOnly") == true,
+                "source replacement bypasses a display cache already sampled in the same frame");
+            DynamicCall(setting, "Set", 20);
+            Check((int)EntryValue(entry) == 10 && AttributeFlag(setting, "Browsable") == false &&
+                AttributeFlag(setting, "ReadOnly") == true && oldTag.Reads == oldReads,
+                "a write after same-frame description replacement reads the new hidden/locked source, never the detached one");
+            Check((bool)DynamicCall(setting, "ConsumeVisibilityChange"),
+                "a replacement discovered by a write retains the visibility change for the list owner");
+
+            currentTag.Visible = true;
+            currentTag.Locked = false;
+            DynamicCall(setting, "Set", 20);
+            Check((int)EntryValue(entry) == 20, "the same wrapper becomes writable when its replacement tag unlocks");
+            oldTag.Visible = false;
+            oldTag.Locked = true;
+            DynamicCall(setting, "RefreshDisplayAttributes", 11);
+            Check(AttributeFlag(setting, "Browsable") == true && AttributeFlag(setting, "ReadOnly") == false && oldTag.Reads == oldReads,
+                "later mutations of a detached source cannot override the current tag");
+
+            ReplaceDescription(entry);
+            DynamicCall(setting, "RefreshDynamicAttributes");
+            Check(AttributeFlag(setting, "Browsable") == null && AttributeFlag(setting, "ReadOnly") == null,
+                "removing all tags withdraws the old overrides rather than retaining stale state");
+            DynamicCall(setting, "Set", 30);
+            Check((int)EntryValue(entry) == 30, "a removed lock cannot remain latched at the write boundary");
+
+            entry.GetType().BaseType.GetField("<Description>k__BackingField", Instance).SetValue(entry, originalDescription);
+            DynamicCall(setting, "Set", 40);
+            Check((int)EntryValue(entry) == 30 && AttributeFlag(setting, "Browsable") == false && AttributeFlag(setting, "ReadOnly") == true,
+                "restoring an earlier description reconnects its current state, including a lock set while detached");
+        }
+
+        private static void DynamicTagArrayReplacement()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "replacement-array.cfg"));
+            var oldTag = new DynamicFieldTags.ConfigurationManagerAttributes();
+            object entry = BindTagged(config, "Child", typeof(int), 10,
+                new System.ComponentModel.BrowsableAttribute(false), new System.ComponentModel.ReadOnlyAttribute(true), oldTag);
+            object setting = WrapConfig(entry);
+            object description = EntryDescription(entry);
+            object[] tags = EntryTags(entry);
+            var currentTag = new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false };
+            tags[2] = currentTag;
+            DynamicCall(setting, "RefreshDynamicAttributes");
+            Check(ReferenceEquals(description, EntryDescription(entry)) && ReferenceEquals(tags, EntryTags(entry)) &&
+                AttributeFlag(setting, "Browsable") == true && AttributeFlag(setting, "ReadOnly") == false,
+                "element replacement is detected even when the description and Tags array identities stay unchanged");
+
+            currentTag.Browsable = null;
+            currentTag.ReadOnly = null;
+            DynamicCall(setting, "RefreshDynamicAttributes");
+            Check(AttributeFlag(setting, "Browsable") == false && AttributeFlag(setting, "ReadOnly") == true,
+                "nullable replacement values fall back to earlier static sources in the current array");
+            currentTag.Browsable = true;
+            currentTag.ReadOnly = false;
+            tags[0] = currentTag;
+            tags[1] = "Hidden";
+            tags[2] = "ReadOnly";
+            DynamicCall(setting, "Set", 20);
+            Check((int)EntryValue(entry) == 10 && AttributeFlag(setting, "Browsable") == false && AttributeFlag(setting, "ReadOnly") == true,
+                "reordering an unchanged source before static overrides does not let it bypass the new order");
+            tags[0] = null;
+            tags[1] = null;
+            tags[2] = null;
+            DynamicCall(setting, "RefreshDynamicAttributes");
+            Check(AttributeFlag(setting, "Browsable") == null && AttributeFlag(setting, "ReadOnly") == null,
+                "removing every element in-place clears both effective overrides");
+            tags[1] = new DynamicFieldTags.ConfigurationManagerAttributes { ReadOnly = true };
+            DynamicCall(setting, "Set", 20);
+            Check((int)EntryValue(entry) == 10 && AttributeFlag(setting, "ReadOnly") == true,
+                "a new lock is detected after the prior sources were all removed");
+
+            object initiallyPlain = BindTagged(config, "Initially plain", typeof(int), 10);
+            object plainWrapper = WrapConfig(initiallyPlain);
+            ReplaceDescription(initiallyPlain, new DynamicFieldTags.ConfigurationManagerAttributes { ReadOnly = true });
+            DynamicCall(plainWrapper, "Set", 20);
+            Check((int)EntryValue(initiallyPlain) == 10 && AttributeFlag(plainWrapper, "ReadOnly") == true,
+                "an entry without initial dynamic attributes still observes a later source at its write boundary");
+        }
+
+        private static void DynamicReplacementScope()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "replacement-scope.cfg"));
+            Type settingType = _assembly.GetType("ConfigurationManager.SettingEntryBase", true);
+            Type drawerDelegateType = settingType.GetProperty("CustomDrawer").PropertyType;
+            var argument = System.Linq.Expressions.Expression.Parameter(drawerDelegateType.GetGenericArguments()[0], "entry");
+            Delegate originalDrawer = System.Linq.Expressions.Expression.Lambda(drawerDelegateType,
+                System.Linq.Expressions.Expression.Empty(), argument).Compile();
+            Delegate replacementDrawer = System.Linq.Expressions.Expression.Lambda(drawerDelegateType,
+                System.Linq.Expressions.Expression.Empty(), argument).Compile();
+            var oldTag = new DynamicMetadataTags.ConfigurationManagerAttributes
+                { Browsable = true, ReadOnly = false, DispName = "Original name", Category = "Original category", CustomDrawer = originalDrawer };
+            object entry = BindTagged(config, "Child", typeof(int), 10, oldTag);
+            object setting = WrapConfig(entry);
+            var replacementTag = new DynamicMetadataTags.ConfigurationManagerAttributes
+                { Browsable = false, ReadOnly = true, DispName = "New name", Category = "New category", CustomDrawer = replacementDrawer };
+            ReplaceDescription(entry, replacementTag);
+            DynamicCall(setting, "RefreshDynamicAttributes");
+            Check(AttributeFlag(setting, "Browsable") == false && AttributeFlag(setting, "ReadOnly") == true,
+                "replacement updates the two supported dynamic flags");
+            Check((string)settingType.GetProperty("DispName").GetValue(setting) == "Original name" &&
+                (string)settingType.GetProperty("Category").GetValue(setting) == "Original category" &&
+                (string)settingType.GetProperty("Description").GetValue(setting) == "Dynamic attribute test" &&
+                ReferenceEquals(settingType.GetProperty("CustomDrawer").GetValue(setting), originalDrawer),
+                "refresh cannot replace labels, grouping, descriptions or custom drawers during an active GUI layout");
+            Check(oldTag.CategoryReads == 1 && replacementTag.CategoryReads == 0,
+                "reconnecting dynamic sources does not invoke unrelated metadata getters");
+
+            var throwingTag = new DynamicPropertyTags.ConfigurationManagerAttributes
+                { Visible = true, Locked = false, ThrowReadOnly = true };
+            ReplaceDescription(entry, throwingTag);
+            DynamicCall(setting, "Set", 20);
+            Check((int)EntryValue(entry) == 10 && AttributeFlag(setting, "ReadOnly") == true,
+                "a replacement getter that fails before any successful read starts locked");
+            throwingTag.ThrowReadOnly = false;
+            DynamicCall(setting, "Set", 20);
+            Check((int)EntryValue(entry) == 20 && AttributeFlag(setting, "ReadOnly") == false,
+                "a replacement getter can recover and unlock without another recollection");
+        }
+
+        private static void DynamicReplacementEditing()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "replacement-editing.cfg"));
+            object entry = BindTagged(config, "Shortcut", _shortcutType, NewShortcut("F2"),
+                new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false });
+            object setting = WrapConfig(entry);
+            object window = NewShortcutDialog(setting);
+            try
+            {
+                DialogCall(window, "BeginKeyboardShortcutCapture", 1);
+                DialogCall(window, "CompleteKeyboardShortcutCapture", NewShortcut("X"));
+                DialogCall(window, "BeginKeyboardShortcutCapture", 2);
+                ReplaceDescription(entry, new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = true });
+                DialogCall(window, "ApplySettingValue");
+                Check(!DialogCaptureActive(window) && EntryValue(entry).ToString() == "F2" && DialogDraft(window).ToString() == "F2",
+                    "replacement lock at Apply cancels the recorder and discards an already staged draft");
+                ReplaceDescription(entry, new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false });
+                DialogCall(window, "RefreshEditingState");
+                DialogCall(window, "BeginKeyboardShortcutCapture", 3);
+                ReplaceDescription(entry, new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = false });
+                Check(!(bool)DialogCall(window, "RefreshEditingState") && !DialogCaptureActive(window) &&
+                    !(bool)window.GetType().GetProperty("IsOpen", Instance).GetValue(window),
+                    "replacement visibility closes the existing editor and cancels its recorder");
+
+                ReplaceDescription(entry, new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false });
+                DrawerCall("BeginKeyboardShortcutCapture", setting, 4);
+                ReplaceDescription(entry, new DynamicFieldTags.ConfigurationManagerAttributes { ReadOnly = true });
+                DrawerCall("CompleteKeyboardShortcutCapture", NewShortcut("Y"));
+                Check(!MainCaptureActive && EntryValue(entry).ToString() == "F2",
+                    "a main-window recorder cannot submit through a detached permissive tag");
+            }
+            finally
+            {
+                DrawerCall("CancelKeyboardShortcutCapture");
+                DialogCall(window, "Dispose");
+            }
+        }
+
+        private static void DynamicEditorTransitions()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "dynamic-editor.cfg"));
+            var tag = new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false };
+            object entry = BindTagged(config, "Shortcut", _shortcutType, NewShortcut("F2"), tag);
+            object setting = WrapConfig(entry);
+            object window = NewShortcutDialog(setting);
+            try
+            {
+                DialogCall(window, "BeginKeyboardShortcutCapture", 1);
+                DialogCall(window, "CompleteKeyboardShortcutCapture", NewShortcut("X"));
+                DialogCall(window, "BeginKeyboardShortcutCapture", 2);
+                tag.ReadOnly = true;
+                Check((bool)DialogCall(window, "RefreshEditingState") && !DialogCaptureActive(window) &&
+                    DialogDraft(window).ToString() == "F2" && EntryValue(entry).ToString() == "F2",
+                    "a live lock cancels recording and discards the pending draft while keeping the editor open");
+                EntryValue(entry, NewShortcut("F3"));
+                tag.ReadOnly = false;
+                DialogCall(window, "RefreshEditingState");
+                Check(DialogDraft(window).ToString() == "F3", "unlocking starts with the owner's current value, not the old draft");
+                window.GetType().GetField("valueToSet", Instance).SetValue(window, NewShortcut("Y"));
+                tag.ReadOnly = true;
+                DialogCall(window, "ApplySettingValue");
+                Check(EntryValue(entry).ToString() == "F3" && DialogDraft(window).ToString() == "F3",
+                    "Apply rechecks an unsampled lock and cannot retain a stale editable draft");
+                DialogCall(window, "ResetSettingValue");
+                Check(DialogDraft(window).ToString() == "F3", "Reset cannot replace a locked editor draft with the default");
+                tag.ReadOnly = false;
+                DialogCall(window, "RefreshEditingState");
+                DialogCall(window, "ResetSettingValue");
+                Check(DialogDraft(window).ToString() == "F2" && EntryValue(entry).ToString() == "F3",
+                    "an unlocked Reset stages the default without writing until Apply");
+                DialogCall(window, "BeginKeyboardShortcutCapture", 3);
+                tag.Browsable = false;
+                Check(!(bool)DialogCall(window, "RefreshEditingState") && !DialogCaptureActive(window) &&
+                    !(bool)window.GetType().GetProperty("IsOpen", Instance).GetValue(window),
+                    "hiding an entry closes its editor and cancels the active recorder");
+                DialogCall(window, "CompleteKeyboardShortcutCapture", NewShortcut("Z"));
+                DialogCall(window, "ApplySettingValue");
+                Check(EntryValue(entry).ToString() == "F3", "late completion or Apply after hiding cannot write the old setting");
+            }
+            finally { DialogCall(window, "Dispose"); }
+        }
+
+        private static void DynamicMainWindowGuards()
+        {
+            object config = NewConfig(Path.Combine(_suiteRoot, "dynamic-main.cfg"));
+            var tag = new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false };
+            object entry = BindTagged(config, "Shortcut", _shortcutType, NewShortcut("F2"), tag);
+            object setting = WrapConfig(entry);
+            try
+            {
+                DrawerCall("BeginKeyboardShortcutCapture", setting, 1);
+                tag.Browsable = false;
+                DrawerCall("CompleteKeyboardShortcutCapture", NewShortcut("X"));
+                Check(!MainCaptureActive && EntryValue(entry).ToString() == "F2",
+                    "a pending main-window shortcut cannot save after its source tag becomes hidden");
+                tag.Browsable = true;
+                DrawerCall("BeginKeyboardShortcutCapture", setting, 2);
+                Check(MainCaptureActive, "a fresh capture rechecks a source that became visible again");
+                tag.ReadOnly = true;
+                DrawerCall("CompleteKeyboardShortcutCapture", NewShortcut("Y"));
+                Check(!MainCaptureActive && EntryValue(entry).ToString() == "F2",
+                    "capture completion observes a new source lock before writing");
+            }
+            finally { DrawerCall("CancelKeyboardShortcutCapture"); }
+
+            var rangeTag = new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = false };
+            object ranged = NewRangeSetting("dynamic-range", out object rangeEntry, rangeTag);
+            TrackPendingRange(ranged, "10", "25");
+            rangeTag.ReadOnly = true;
+            DrawerCall("FinishPendingRangeTextEditors");
+            Check((float)EntryValue(rangeEntry) == 10f, "losing focus cannot flush stale numeric text after a dynamic lock");
+            rangeTag.ReadOnly = false;
+            DrawerCall("FinishPendingRangeTextEditors");
+            Check((float)EntryValue(rangeEntry) == 10f, "unlocking cannot resurrect the discarded numeric buffer");
+            DrawerCall("ApplyPendingRangeText", ranged, "35");
+            Check((float)EntryValue(rangeEntry) == 35f, "fresh numeric input remains editable after the source unlocks");
+        }
+
+        private static void DynamicManagerFiltering()
+        {
+            Type managerType = _assembly.GetType("ConfigurationManager.ConfigurationManager", true);
+            object manager = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(managerType);
+            object config = NewConfig(Path.Combine(_suiteRoot, "dynamic-filtering.cfg"));
+            FieldInfo showAdvanced = managerType.GetField("_showAdvanced", Static);
+            FieldInfo showKeybinds = managerType.GetField("_showKeybinds", Static);
+            object priorAdvanced = showAdvanced.GetValue(null);
+            object priorKeybinds = showKeybinds.GetValue(null);
+            try
+            {
+                showAdvanced.SetValue(null, BindTagged(config, "Show advanced", typeof(bool), true));
+                showKeybinds.SetValue(null, BindTagged(config, "Show keybinds", typeof(bool), false));
+                managerType.GetField("_searchString", Instance).SetValue(manager, "");
+                managerType.GetField("_pluginsWithoutSettings", Instance).SetValue(manager, new List<string> { "Empty plugin" });
+                foreach (string name in new[] { "_allSettings", "_filteredSetings", "_attributeSettings", "_blockedSettingLayouts" })
+                {
+                    FieldInfo field = managerType.GetField(name, Instance);
+                    field.SetValue(manager, Activator.CreateInstance(field.FieldType));
+                }
+                var all = (IList)managerType.GetField("_allSettings", Instance).GetValue(manager);
+                var candidates = (IList)managerType.GetField("_attributeSettings", Instance).GetValue(manager);
+                object metadata = Activator.CreateInstance(_configType.Assembly.GetType("BepInEx.BepInPlugin", true),
+                    "tests.dynamic-filtering", "Dynamic plugin", "1.0.0");
+                var tags = new List<DynamicPropertyTags.ConfigurationManagerAttributes>();
+                for (int index = 0; index < 65; index++)
+                {
+                    var tag = new DynamicPropertyTags.ConfigurationManagerAttributes { Visible = false, Locked = false };
+                    object setting = WrapConfig(BindTagged(config, "Child " + index, typeof(int), 10, tag));
+                    setting.GetType().GetProperty("PluginInfo", Instance).SetValue(setting, metadata);
+                    all.Add(setting);
+                    candidates.Add(setting);
+                    tags.Add(tag);
+                    tag.Reads = 0;
+                }
+                Action rebuild = () => managerType.GetMethod("RebuildFilteredSettingList", Instance).Invoke(manager, null);
+                Func<int> visiblePlugins = () => ((IList)managerType.GetField("_filteredSetings", Instance).GetValue(manager)).Count;
+                Func<bool> dirty = () => (bool)managerType.GetField("_settingsFilterDirty", Instance).GetValue(manager);
+                rebuild();
+                Check(all.Count == 65 && visiblePlugins() == 0 &&
+                    ((string)managerType.GetField("_modsWithoutSettings", Instance).GetValue(manager)).Contains("Dynamic plugin"),
+                    "initially hidden settings remain collected and their plugin appears in the empty-settings summary");
+
+                tags[64].Visible = true;
+                managerType.GetMethod("RefreshDynamicSettingAttributes", Instance).Invoke(manager, new object[] { 100 });
+                Check(tags.Take(64).All(tag => tag.Reads == 2) && tags[64].Reads == 0 && !dirty(),
+                    "one background pass reads only 64 candidates rather than scanning every hidden tag");
+                managerType.GetMethod("RefreshDynamicSettingAttributes", Instance).Invoke(manager, new object[] { 101 });
+                Check(tags[64].Reads == 2 && dirty() && visiblePlugins() == 0,
+                    "the next pass reaches the remaining hidden entry but does not mutate the current IMGUI list");
+                rebuild();
+                Check(visiblePlugins() == 1 && !dirty() && all.Count == 65 &&
+                    !((string)managerType.GetField("_modsWithoutSettings", Instance).GetValue(manager)).Contains("Dynamic plugin"),
+                    "the safe rebuild reveals the existing wrapper and removes its plugin from the empty summary");
+
+                tags[64].Visible = false;
+                managerType.GetMethod("RefreshSettingAttributes", Instance).Invoke(manager, new[] { all[64], (object)102 });
+                Check(dirty() && visiblePlugins() == 1, "a visible row also defers structural changes until rebuilding");
+                rebuild();
+                Check(visiblePlugins() == 0 && all.Count == 65,
+                    "hiding the entry again removes only the displayed row, retaining every source for future changes");
+
+                object staticEntry = BindTagged(config, "Initially static hidden", typeof(int), 10, "Hidden");
+                object staticWrapper = WrapConfig(staticEntry);
+                staticWrapper.GetType().GetProperty("PluginInfo", Instance).SetValue(staticWrapper, metadata);
+                Check(!(bool)staticWrapper.GetType().GetProperty("HasDynamicAttributes", Instance).GetValue(staticWrapper),
+                    "the new candidate has no dynamic source when collected");
+                all.Add(staticWrapper);
+                candidates.Add(staticWrapper);
+                ReplaceDescription(staticEntry, new DynamicFieldTags.ConfigurationManagerAttributes { Browsable = true, ReadOnly = true });
+                managerType.GetMethod("RefreshDynamicSettingAttributes", Instance).Invoke(manager, new object[] { 103 });
+                Check(AttributeFlag(staticWrapper, "Browsable") == true && AttributeFlag(staticWrapper, "ReadOnly") == true && dirty(),
+                    "bounded background polling discovers a replacement on an initially static hidden entry");
+                rebuild();
+                Check(visiblePlugins() == 1 && all.Count == 66,
+                    "an initially static hidden wrapper reappears without collecting settings again");
+            }
+            finally
+            {
+                showAdvanced.SetValue(null, priorAdvanced);
+                showKeybinds.SetValue(null, priorKeybinds);
+            }
+        }
+
+        private static void DynamicPopupOwnership()
+        {
+            Type boxType = _assembly.GetType("ConfigurationManager.Utilities.ComboBox", true);
+            object otherBox = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(boxType);
+            object ownerBox = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(boxType);
+            object otherSetting = NewShortcutSetting("dynamic-other-popup", out _);
+            object ownerSetting = NewShortcutSetting("dynamic-owner-popup", out _);
+            var cache = (IDictionary)_drawerType.GetField("ComboBoxCache", Static).GetValue(null);
+            FieldInfo owner = boxType.GetField("currentDropdownOwner", Static);
+            FieldInfo shown = boxType.GetField("isShown", Static);
+            FieldInfo forceHide = boxType.GetField("forceToUnShow", Static);
+            FieldInfo control = boxType.GetField("useControlID", Static);
+            FieldInfo clicked = boxType.GetField("isClickedComboButton", Instance);
+            PropertyInfo drawer = boxType.GetProperty("CurrentDropdownDrawer", Static);
+            object priorOwner = owner.GetValue(null);
+            object priorShown = shown.GetValue(null);
+            object priorForceHide = forceHide.GetValue(null);
+            object priorControl = control.GetValue(null);
+            object priorDrawer = drawer.GetValue(null);
+            Action draw = () => { };
+            try
+            {
+                cache.Add(otherSetting, otherBox);
+                cache.Add(ownerSetting, ownerBox);
+                clicked.SetValue(otherBox, true);
+                clicked.SetValue(ownerBox, true);
+                owner.SetValue(null, ownerBox);
+                shown.SetValue(null, true);
+                forceHide.SetValue(null, true);
+                control.SetValue(null, 23);
+                drawer.SetValue(null, draw);
+
+                DrawerCall("CancelSettingEditing", otherSetting);
+                Check(!cache.Contains(otherSetting) && cache.Contains(ownerSetting) && !(bool)clicked.GetValue(otherBox) &&
+                    ReferenceEquals(owner.GetValue(null), ownerBox) && ReferenceEquals(drawer.GetValue(null), draw) &&
+                    (bool)shown.GetValue(null) && (int)control.GetValue(null) == 23,
+                    "canceling another setting removes only its cache and preserves the active popup owner and callback");
+
+                DrawerCall("CancelSettingEditing", ownerSetting);
+                Check(!cache.Contains(ownerSetting) && !(bool)clicked.GetValue(ownerBox) &&
+                    owner.GetValue(null) == null && drawer.GetValue(null) == null && !(bool)shown.GetValue(null) &&
+                    !(bool)forceHide.GetValue(null) && (int)control.GetValue(null) == -1,
+                    "canceling the actual owner closes the popup and clears its pending selection callback and control state");
+            }
+            finally
+            {
+                cache.Remove(otherSetting);
+                cache.Remove(ownerSetting);
+                owner.SetValue(null, priorOwner);
+                shown.SetValue(null, priorShown);
+                forceHide.SetValue(null, priorForceHide);
+                control.SetValue(null, priorControl);
+                drawer.SetValue(null, priorDrawer);
+            }
         }
 
         private static void RangeParsing(string culture)
@@ -785,14 +1423,14 @@ namespace ConfigurationManager.Tests
             }
         }
 
-        private static object NewRangeSetting(string key, out object configEntry)
+        private static object NewRangeSetting(string key, out object configEntry, params object[] tags)
         {
             Assembly bepinex = _configType.Assembly;
             object config = NewConfig(Path.Combine(_suiteRoot, key + ".cfg"));
             Type rangeType = bepinex.GetType("BepInEx.Configuration.AcceptableValueRange`1", true).MakeGenericType(typeof(float));
             object range = Activator.CreateInstance(rangeType, 10f, 60f);
             object description = Activator.CreateInstance(bepinex.GetType("BepInEx.Configuration.ConfigDescription", true),
-                "Range test", range, new object[0]);
+                "Range test", range, tags);
             MethodInfo bind = _bindString.GetGenericMethodDefinition().MakeGenericMethod(typeof(float));
             configEntry = bind.Invoke(config, new[] { Activator.CreateInstance(_definitionType, "Range", key), 10f, description });
             return Activator.CreateInstance(_assembly.GetType("ConfigurationManager.ConfigSettingEntry", true), configEntry, null);

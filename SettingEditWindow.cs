@@ -24,6 +24,10 @@ namespace ConfigurationManager
         private const int WindowId = -6800;
         private const string NewItemFieldControlName = "StringListNewItemField";
         private SettingEntryBase setting;
+        private bool _editingReadOnly;
+        private bool _editingLocked;
+        private bool _drawLocked;
+        private bool _drawingWindow;
 
         private static SettingEntryBase _currentKeyboardShortcutToSet;
         private SettingFieldDrawer.ShortcutCaptureState _shortcutCapture;
@@ -87,8 +91,7 @@ namespace ConfigurationManager
 
         public void EditSetting(SettingEntryBase setting)
         {
-            if (setting is ExternalSettingEntry external && (external.ReadOnly == true || !external.IsActive)) return;
-            if (setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config)) return;
+            if (!SettingFieldDrawer.CanEditSetting(setting)) return;
             SettingFieldDrawer.CancelKeyboardShortcutCapture();
             CancelKeyboardShortcutCapture();
             if (this.setting == setting && IsOpen)
@@ -144,6 +147,64 @@ namespace ConfigurationManager
             if (setting is ExternalSettingEntry external && !external.IsActive) Dispose();
         }
 
+        // Called from Update and action boundaries; no IMGUI or frame-clock access.
+        internal bool RefreshEditingState()
+        {
+            setting?.RefreshDynamicAttributes();
+            return UpdateEditingState();
+        }
+
+        private bool UpdateEditingState()
+        {
+            if (setting == null) return false;
+            if (setting.Browsable == false || setting is ExternalSettingEntry external && !external.IsActive)
+            {
+                IsOpen = false;
+                valueToSet = null;
+                dummyCustomDrawerConfigEntry = null;
+                _externalText = null;
+                _externalTextEdited = false;
+                return false;
+            }
+
+            bool readOnly = setting.ReadOnly == true;
+            bool locked = readOnly ||
+                setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config);
+            if (_editingReadOnly != readOnly)
+            {
+                // A dynamic ReadOnly change replaces the draft with the owner's
+                // current value; a temporary PoV permission lock has a separate policy.
+                InitializeWindow();
+            }
+            else if (_editingLocked != locked)
+            {
+                _editingLocked = locked;
+                // Stop partial input while preserving the existing PoV draft, which
+                // can still be applied if the provider restores permission later.
+                ClearCache();
+            }
+            return true;
+        }
+
+        private bool CanEditSetting()
+        {
+            bool editable = SettingFieldDrawer.CanEditSetting(setting);
+            return UpdateEditingState() && editable;
+        }
+
+        private bool CanEditSettingForDrawing()
+        {
+            bool editable = CanEditSetting();
+            EnsureDrawingState();
+            return editable;
+        }
+
+        private void EnsureDrawingState()
+        {
+            if (_drawingWindow && (!IsOpen || _drawLocked != _editingLocked))
+                GUIUtility.ExitGUI();
+        }
+
         internal void Dispose()
         {
             IsOpen = false;
@@ -163,6 +224,13 @@ namespace ConfigurationManager
             if (!IsOpen)
                 return;
 
+            setting.RefreshDisplayAttributes(Time.frameCount);
+            if (!UpdateEditingState()) return;
+            if (Event.current.type == EventType.Layout)
+                _drawLocked = _editingLocked;
+            else if (_drawLocked != _editingLocked)
+                GUIUtility.ExitGUI(); // Rebuild the locked/editor shape at the next Layout.
+
             if (!_windowGeometryDirty)
             {
                 _windowRect.size = _windowSizeEditSetting.Value;
@@ -172,7 +240,15 @@ namespace ConfigurationManager
             Color color = GUI.backgroundColor;
             GUI.backgroundColor = Palette.WindowBackground;
 
-            Rect drawnWindow = GUI.Window(WindowId, _windowRect, DrawWindow, $"{setting.PluginInfo.Name} {setting.PluginInfo.Version}", GetWindowStyle());
+            Rect drawnWindow;
+            try
+            {
+                drawnWindow = GUI.Window(WindowId, _windowRect, DrawWindow, $"{setting.PluginInfo.Name} {setting.PluginInfo.Version}", GetWindowStyle());
+            }
+            finally
+            {
+                GUI.backgroundColor = color;
+            }
             if (_pendingWindowSize.HasValue)
             {
                 drawnWindow.size = _pendingWindowSize.Value;
@@ -187,7 +263,6 @@ namespace ConfigurationManager
             if (_windowGeometryDirty && !mouseHeld && !_windowGeometrySaveFailed)
                 FlushWindowGeometry();
 
-            GUI.backgroundColor = color;
         }
 
         private void UpdateStringList()
@@ -229,6 +304,9 @@ namespace ConfigurationManager
         private void InitializeWindow()
         {
             ClearCache();
+            _editingReadOnly = setting.ReadOnly == true;
+            _editingLocked = _editingReadOnly ||
+                setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config);
             listEnum = null;
             _enumContent = null;
             listIndex = -1;
@@ -247,7 +325,7 @@ namespace ConfigurationManager
             _scrollPositionEnum = Vector2.zero;
 
             dummyCustomDrawerConfigEntry = null;
-            if (setting is ConfigSettingEntry newSetting && (setting.CustomDrawer != null || setting.CustomHotkeyDrawer != null))
+            if (!_editingReadOnly && setting is ConfigSettingEntry newSetting && (setting.CustomDrawer != null || setting.CustomHotkeyDrawer != null))
             {
                 // Create dummy entry to not change original config entry
                 Type genericType = typeof(ConfigEntry<>).MakeGenericType(newSetting.Entry.SettingType);
@@ -395,20 +473,30 @@ namespace ConfigurationManager
         private void DrawWindow(int windowID)
         {
             _shortcutCaptureDrawn = false;
+            _drawingWindow = true;
+            bool completed = false;
+            bool guiEnabled = GUI.enabled;
+            Color backgroundColor = GUI.backgroundColor;
             SettingFieldDrawer.RangeTextEditor.BeginWindowEvent();
             try
             {
                 DrawWindowBackgroundDimming(_windowRect.size);
                 DrawWindowContents(windowID);
+                completed = true;
             }
             finally
             {
-                try { FinishUndrawnRangeText(); }
+                // An interrupted IMGUI pass did not visit all fields. Their pending
+                // input must not be finalized merely because drawing exited early.
+                try { if (completed) FinishUndrawnRangeText(); }
                 finally
                 {
-                    if (IsRecordingKeyboardShortcut && !_shortcutCaptureDrawn)
+                    if (completed && IsRecordingKeyboardShortcut && !_shortcutCaptureDrawn)
                         CancelKeyboardShortcutCapture();
                     SettingFieldDrawer.RangeTextEditor.EndWindowEvent();
+                    _drawingWindow = false;
+                    GUI.enabled = guiEnabled;
+                    GUI.backgroundColor = backgroundColor;
                 }
             }
         }
@@ -420,8 +508,7 @@ namespace ConfigurationManager
 
         private void ApplyRangeText(string text)
         {
-            if (setting == null || setting.ReadOnly == true || setting.AcceptableValueRange.Key == null ||
-                setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config)) return;
+            if (!CanEditSetting() || setting.AcceptableValueRange.Key == null) return;
             float min = (float)Convert.ToDouble(setting.AcceptableValueRange.Key, CultureInfo.InvariantCulture);
             float max = (float)Convert.ToDouble(setting.AcceptableValueRange.Value, CultureInfo.InvariantCulture);
             if (SettingFieldDrawer.TryParseRangeText(text, min, max, setting.SettingType, out object parsed))
@@ -469,11 +556,10 @@ namespace ConfigurationManager
 
             GUILayout.Space(5f);
 
-            bool povLocked = setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config);
             var guiEnabled = GUI.enabled;
             try
             {
-                if (povLocked)
+                if (_drawLocked)
                 {
                     GUI.enabled = false;
                     object lockedValue = setting.Get();
@@ -483,10 +569,11 @@ namespace ConfigurationManager
                     GUILayout.Label(lockedContent, GetLabelStyle());
                 }
                 else DrawSettingValue();
+                EnsureDrawingState();
             }
             finally
             {
-                if (povLocked || !Utilities.ComboBox.IsShown()) GUI.enabled = guiEnabled;
+                if (_drawLocked || !Utilities.ComboBox.IsShown()) GUI.enabled = guiEnabled;
             }
 
             if (!errorOnSetting.IsNullOrWhiteSpace())
@@ -585,27 +672,30 @@ namespace ConfigurationManager
         {
             // A hidden/changed drawer must not leave an older pending value behind Apply.
             FinishUndrawnRangeText();
+            bool editable = !_editingLocked;
+            EnsureDrawingState();
             ExternalSettingEntry external = setting as ExternalSettingEntry;
             bool externalText = external != null && external.UsesTextEditor;
-            bool povLocked = setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config);
             GUILayout.BeginHorizontal();
             {
                 var enabled = GUI.enabled;
-                GUI.enabled = enabled && !povLocked && !IsPendingValueEqualTo(setting.DefaultValue);
+                GUI.enabled = enabled && editable && !IsPendingValueEqualTo(setting.DefaultValue);
                 if (externalText)
                 {
                     if (GUILayout.Button(UiText.ResetSettingText, GetButtonStyle(), GUILayout.ExpandWidth(false)))
                         ResetExternalValue();
                 }
                 else DrawDefaultButton();
+                EnsureDrawingState();
                 GUI.enabled = enabled;
 
                 GUILayout.Label(UiText.PressEscapeHintEditWindow, GetLabelStyleInfo(), GUILayout.ExpandWidth(true));
 
                 enabled = GUI.enabled;
-                GUI.enabled = enabled && !povLocked && !IsPendingValueEqualTo(setting.Get());
+                GUI.enabled = enabled && editable && !IsPendingValueEqualTo(setting.Get());
                 if (GUILayout.Button(UiText.ApplyButtonEditWindow, GetButtonStyle(), GUILayout.ExpandWidth(false)))
                     ApplySettingValue();
+                EnsureDrawingState();
 
                 GUI.enabled = enabled;
 
@@ -617,8 +707,7 @@ namespace ConfigurationManager
 
         private void ApplySettingValue()
         {
-            if (setting is ExternalSettingEntry readOnly && readOnly.ReadOnly == true) return;
-            if (setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config)) return;
+            if (!CanEditSetting()) return;
             if (rangeTextEditor.FinishOnWindowClose(out string pendingRange)) ApplyRangeText(pendingRange);
             if (setting is ExternalSettingEntry external && external.UsesTextEditor)
             {
@@ -641,6 +730,7 @@ namespace ConfigurationManager
                     }
                     InitializeWindow();
                 }
+                catch (ExitGUIException) { throw; }
                 catch (Exception e)
                 {
                     errorOnSetting = e.ToString();
@@ -650,7 +740,7 @@ namespace ConfigurationManager
 
         private void ResetExternalValue()
         {
-            if (setting.ReadOnly == true) return;
+            if (!CanEditSetting()) return;
             valueToSet = setting.DefaultValue;
             _externalText = ((ExternalSettingEntry)setting).FormatValue(valueToSet);
             _externalTextEdited = false;
@@ -751,8 +841,10 @@ namespace ConfigurationManager
             try
             {
                 drawerFunction();
+                EnsureDrawingState();
                 return true;
             }
+            catch (ExitGUIException) { throw; }
             catch (Exception e)
             {
                 LogWarning(e);
@@ -765,6 +857,7 @@ namespace ConfigurationManager
         {
             if (setting.CustomDrawer == null && setting.CustomHotkeyDrawer == null)
                 return false;
+            if (!CanEditSettingForDrawing()) return true;
             if (SettingFieldDrawer.IsSettingFailedToCustomDraw(setting))
             {
                 GUILayout.Label("Error when calling custom drawer function.");
@@ -809,6 +902,7 @@ namespace ConfigurationManager
                 else
                     result = false;
             }
+            catch (ExitGUIException) { throw; }
             catch (Exception e)
             {
                 SettingFieldDrawer.SetSettingFailedToCustomDraw(setting, e);
@@ -817,15 +911,14 @@ namespace ConfigurationManager
             finally
             {
                 instance.SetRightColumnWidth(rightColumn);
+                GUI.contentColor = color;
+                GUI.skin.textField.fontSize = textFieldFontSize;
+                GUI.skin.textArea.fontSize = textAreaFontSize;
+                GUI.skin.label.fontSize = labelFontSize;
+                GUI.skin.button.fontSize = buttonFontSize;
             }
 
             GUILayout.EndHorizontal();
-
-            GUI.contentColor = color;
-            GUI.skin.textField.fontSize = textFieldFontSize;
-            GUI.skin.textArea.fontSize = textAreaFontSize;
-            GUI.skin.label.fontSize = labelFontSize;
-            GUI.skin.button.fontSize = buttonFontSize;
 
             if (result && dummyCustomDrawerConfigEntry != null)
                 valueToSet = dummyCustomDrawerConfigEntry.BoxedValue;
@@ -1041,40 +1134,34 @@ namespace ConfigurationManager
             if (setting.DefaultValue != null)
             {
                 if (DrawResetButton())
-                {
-                    if (setting.SettingType == typeof(Color))
-                    {
-                        valueToSet = Utilities.Utils.RoundColorToHEX((Color)setting.DefaultValue);
-                        colorAsHEX = $"#{ColorUtility.ToHtmlStringRGBA((Color)valueToSet)}";
-                    }
-                    else
-                    {
-                        valueToSet = setting.DefaultValue;
-                    }
-
-                    if (dummyCustomDrawerConfigEntry != null)
-                        dummyCustomDrawerConfigEntry.BoxedValue = setting.DefaultValue;
-                    InitListIndex();
-                    InitVectorParts();
-                    UpdateStringList();
-                    ClearCache();
-                }
+                    ResetSettingValue();
             }
             else if (setting.SettingType.IsClass)
             {
                 if (DrawResetButton())
-                {
-                    valueToSet = null;
-                    if (dummyCustomDrawerConfigEntry != null)
-                        dummyCustomDrawerConfigEntry.BoxedValue = null;
-                    InitListIndex();
-                    InitVectorParts();
-                    UpdateStringList();
-                    ClearCache();
-                }
+                    ResetSettingValue();
             }
 
             GUI.backgroundColor = color;
+        }
+
+        private void ResetSettingValue()
+        {
+            if (!CanEditSetting()) return;
+            if (setting.DefaultValue == null && !setting.SettingType.IsClass) return;
+            if (setting.SettingType == typeof(Color))
+            {
+                valueToSet = Utilities.Utils.RoundColorToHEX((Color)setting.DefaultValue);
+                colorAsHEX = $"#{ColorUtility.ToHtmlStringRGBA((Color)valueToSet)}";
+            }
+            else
+                valueToSet = setting.DefaultValue;
+            if (dummyCustomDrawerConfigEntry != null)
+                dummyCustomDrawerConfigEntry.BoxedValue = setting.DefaultValue;
+            InitListIndex();
+            InitVectorParts();
+            UpdateStringList();
+            ClearCache();
         }
 
         private void DrawBoolField()
@@ -1200,6 +1287,7 @@ namespace ConfigurationManager
         {
             if (ReferenceEquals(_currentKeyboardShortcutToSet, setting))
             {
+                if (!CanEditSettingForDrawing()) return;
                 GUILayout.Label(UiText.SingleKeyCaptureText, GetLabelStyle(), GUILayout.ExpandWidth(true));
                 GUIUtility.keyboardControl = -1;
 
@@ -1222,7 +1310,10 @@ namespace ConfigurationManager
                 DrawEnumListField();
 
                 if (GUILayout.Button(new GUIContent(UiText.ShortcutKeyText), GetButtonStyle(), GUILayout.ExpandWidth(false)))
+                {
                     BeginKeyCodeCapture();
+                    EnsureDrawingState();
+                }
             }
         }
 
@@ -1230,7 +1321,7 @@ namespace ConfigurationManager
 
         internal void BeginKeyboardShortcutCapture(int frame)
         {
-            if (!IsOpen || !SettingFieldDrawer.CanCaptureShortcut(setting)) return;
+            if (!IsOpen || !CanEditSetting() || !SettingFieldDrawer.CanCaptureShortcut(setting)) return;
             instance?.CancelBuiltInKeyRecordings();
             CancelBuiltInKeyRecording();
             _capturedShortcutSetting = setting;
@@ -1242,7 +1333,7 @@ namespace ConfigurationManager
 
         internal void BeginKeyCodeCapture()
         {
-            if (!IsOpen || !SettingFieldDrawer.HasBuiltInKeyRecorder(setting) || setting.SettingType != typeof(KeyCode)) return;
+            if (!IsOpen || !CanEditSetting() || !SettingFieldDrawer.HasBuiltInKeyRecorder(setting) || setting.SettingType != typeof(KeyCode)) return;
             instance?.CancelBuiltInKeyRecordings();
             CancelBuiltInKeyRecording();
             _currentKeyboardShortcutToSet = setting;
@@ -1266,7 +1357,7 @@ namespace ConfigurationManager
         internal void UpdateKeyboardShortcutCapture()
         {
             if (!IsRecordingKeyboardShortcut) return;
-            if (!IsOpen || !ReferenceEquals(_capturedShortcutSetting, setting) ||
+            if (!IsOpen || !CanEditSetting() || !ReferenceEquals(_capturedShortcutSetting, setting) ||
                 !ReferenceEquals(_currentKeyboardShortcutToSet, setting) || !SettingFieldDrawer.CanCaptureShortcut(setting))
             {
                 CancelKeyboardShortcutCapture();
@@ -1278,7 +1369,7 @@ namespace ConfigurationManager
 
         internal void CompleteKeyboardShortcutCapture(KeyboardShortcut shortcut)
         {
-            bool canApply = IsOpen && _capturedShortcutSetting != null &&
+            bool canApply = IsOpen && CanEditSetting() && _capturedShortcutSetting != null &&
                 ReferenceEquals(_capturedShortcutSetting, setting) &&
                 ReferenceEquals(_currentKeyboardShortcutToSet, setting) && SettingFieldDrawer.CanCaptureShortcut(setting);
             CancelKeyboardShortcutCapture();
@@ -1301,7 +1392,10 @@ namespace ConfigurationManager
             {
                 KeyboardShortcut shortcut = (KeyboardShortcut)valueToSet;
                 if (GUILayout.Button(SettingFieldDrawer.GetKeyboardShortcutContent(shortcut), GetButtonStyle(setting), GUILayout.ExpandWidth(true)))
+                {
                     BeginKeyboardShortcutCapture(Time.frameCount);
+                    EnsureDrawingState();
+                }
 
                 if (GUILayout.Button(UiText.ClearText, GetButtonStyle(), GUILayout.ExpandWidth(false)))
                 {

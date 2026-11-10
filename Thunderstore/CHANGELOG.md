@@ -1,3 +1,17 @@
+## 1.0.9
+
+### Added
+* Refresh standard `Browsable` and `ReadOnly` tags while F1 is open. Dependent settings can hide, reappear, or become editable without reopening the window, including settings hidden when first collected.
+
+### Fixed
+* Reconnect visibility and read-only flags when a mod replaces its configuration description or tags, including replacements made during language changes. Preserve tag precedence and nullable fallback behavior.
+* Recheck the current flags before writing or invoking custom drawers. Discard pending edits and recordings when settings become hidden or read-only, and close their active dropdowns.
+* Defer list changes to the next GUI Layout and preserve unrelated pending input when drawing is interrupted. Retain Path of Valheiman's existing permission and staged-edit behavior.
+
+### Maintenance
+* Cache attribute members and check up to 64 collected BepInEx settings per frame in rotation, alongside visible-row checks.
+* Add regression coverage for dynamic state changes, tag replacement, editing cleanup, and write guards. Move the developer guide to GitHub documentation and keep the README concise.
+
 ## 1.0.8
 
 ### Changed

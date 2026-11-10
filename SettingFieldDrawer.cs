@@ -193,10 +193,33 @@ namespace ConfigurationManager
 
         internal static bool CanCaptureShortcut(SettingEntryBase setting)
         {
-            if (!HasBuiltInKeyRecorder(setting) || setting.SettingType != typeof(KeyboardShortcut) || setting.ReadOnly == true)
-                return false;
+            return HasBuiltInKeyRecorder(setting) && setting.SettingType == typeof(KeyboardShortcut) && CanEditSetting(setting);
+        }
+
+        internal static bool CanEditSetting(SettingEntryBase setting)
+        {
+            if (setting == null) return false;
+            setting.RefreshDynamicAttributes();
+            if (setting.Browsable == false || setting.ReadOnly == true) return false;
             if (setting is ExternalSettingEntry external && !external.IsActive) return false;
             return !(setting is ConfigSettingEntry config) || !PathOfValheimanCompatibility.IsLocked(config);
+        }
+
+        internal static void CancelSettingEditing(SettingEntryBase setting)
+        {
+            if (ReferenceEquals(_capturedShortcutSetting, setting)) CancelKeyboardShortcutCapture();
+            if (ReferenceEquals(_currentKeyboardShortcutToSet, setting)) _currentKeyboardShortcutToSet = null;
+            CancelRangeTextEdit(setting);
+            if (ComboBoxCache.TryGetValue(setting, out ComboBox box))
+            {
+                box.Close();
+                ComboBoxCache.Remove(setting);
+            }
+            if (ColorCache.TryGetValue(setting, out ColorCacheEntry color))
+            {
+                UnityEngine.Object.Destroy(color.Tex);
+                ColorCache.Remove(setting);
+            }
         }
 
         internal static bool IsRecordingKeyboardShortcut => MainShortcutCapture.IsActive;
@@ -214,7 +237,7 @@ namespace ConfigurationManager
 
         internal static void BeginKeyCodeCapture(SettingEntryBase setting)
         {
-            if (!HasBuiltInKeyRecorder(setting) || setting.SettingType != typeof(KeyCode)) return;
+            if (!HasBuiltInKeyRecorder(setting) || setting.SettingType != typeof(KeyCode) || !CanEditSetting(setting)) return;
             _instance?.CancelBuiltInKeyRecordings();
             CancelBuiltInKeyRecording();
             _currentKeyboardShortcutToSet = setting;
@@ -404,7 +427,7 @@ namespace ConfigurationManager
 
         private static void ApplyPendingRangeText(SettingEntryBase setting, string text)
         {
-            if (text == null || setting.ReadOnly == true || setting.AcceptableValueRange.Key == null)
+            if (text == null || !CanEditSetting(setting) || setting.AcceptableValueRange.Key == null)
                 return;
             try
             {
@@ -530,6 +553,12 @@ namespace ConfigurationManager
         {
             if (setting.CustomDrawer == null && setting.CustomHotkeyDrawer == null)
                 return false;
+            if (!CanEditSetting(setting))
+            {
+                CancelSettingEditing(setting);
+                GUIUtility.ExitGUI(); // Retry the newly blocked row at the next Layout.
+                return true;
+            }
             if (IsSettingFailedToCustomDraw(setting))
                 return false;
 
@@ -565,17 +594,20 @@ namespace ConfigurationManager
                 else
                     result = false;
             }
+            catch (ExitGUIException) { throw; }
             catch (Exception e)
             {
                 SetSettingFailedToCustomDraw(setting, e);
                 result = false;
             }
-
-            GUI.contentColor = color;
-            GUI.skin.textField.fontSize = textFieldFontSize;
-            GUI.skin.textArea.fontSize = textAreaFontSize;
-            GUI.skin.label.fontSize = labelFontSize;
-            GUI.skin.button.fontSize = buttonFontSize;
+            finally
+            {
+                GUI.contentColor = color;
+                GUI.skin.textField.fontSize = textFieldFontSize;
+                GUI.skin.textArea.fontSize = textAreaFontSize;
+                GUI.skin.label.fontSize = labelFontSize;
+                GUI.skin.button.fontSize = buttonFontSize;
+            }
 
             return result;
         }
@@ -710,6 +742,7 @@ namespace ConfigurationManager
 
         public static void ClearComboboxCache()
         {
+            foreach (ComboBox box in ComboBoxCache.Values) box.Close();
             ComboBoxCache.Clear();
             ExternalEnumCaches.Clear();
             ComboBox.CurrentDropdownDrawer = null;

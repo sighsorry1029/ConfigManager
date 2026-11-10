@@ -29,6 +29,11 @@ namespace ConfigurationManager
 
         private ConfigFilesEditor _configFilesEditor;
         private SettingEditWindow _configSettingWindow;
+        private readonly List<ConfigSettingEntry> _attributeSettings = new List<ConfigSettingEntry>();
+        private readonly Dictionary<SettingEntryBase, bool> _blockedSettingLayouts = new Dictionary<SettingEntryBase, bool>();
+        private List<string> _pluginsWithoutSettings = new List<string>();
+        private int _nextAttributeRefresh;
+        private bool _settingsFilterDirty;
 
         internal string _selectedCategory;
         internal string _selectedPlugin;
@@ -48,6 +53,9 @@ namespace ConfigurationManager
         {
             if (DisplayingWindow)
             {
+                // Keep the same row/category structure throughout an IMGUI event cycle.
+                if (Event.current.type == EventType.Layout && _settingsFilterDirty)
+                    RebuildFilteredSettingList();
                 CreateStyles();
                 SetUnlockCursor(0, true);
 
@@ -193,6 +201,7 @@ namespace ConfigurationManager
             SettingFieldDrawer.BeginKeyboardShortcutGUI();
             SettingFieldDrawer.RangeTextEditor.BeginWindowEvent();
             SettingFieldDrawer.BeginExternalNumericGUI();
+            bool aborted = false;
             try
             {
                 DrawWindowBackgroundDimming(currentWindowRect.size);
@@ -225,16 +234,26 @@ namespace ConfigurationManager
                     _windowGeometryDirty = true;
                 }
             }
+            catch (ExitGUIException)
+            {
+                aborted = true;
+                throw;
+            }
             finally
             {
                 try
                 {
-                    SettingFieldDrawer.FinishUndrawnRangeTextEditors();
-                    SettingFieldDrawer.EndExternalNumericGUI();
+                    // An interrupted event did not visit the remaining rows. Their
+                    // pending edits must survive until a complete draw can judge them.
+                    if (!aborted)
+                    {
+                        SettingFieldDrawer.FinishUndrawnRangeTextEditors();
+                        SettingFieldDrawer.EndExternalNumericGUI();
+                    }
                 }
                 finally
                 {
-                    SettingFieldDrawer.FinishUndrawnKeyboardShortcutCapture();
+                    if (!aborted) SettingFieldDrawer.FinishUndrawnKeyboardShortcutCapture();
                     SettingFieldDrawer.RangeTextEditor.EndWindowEvent();
                 }
             }
@@ -526,15 +545,22 @@ namespace ConfigurationManager
 
         private void DrawSingleSetting(SettingEntryBase setting)
         {
+            RefreshSettingAttributes(setting, Time.frameCount);
+            bool povLocked = setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config);
+            bool blocked = setting.Browsable == false || setting.ReadOnly == true || povLocked;
+            if (Event.current.type == EventType.Layout)
+                _blockedSettingLayouts[setting] = blocked;
+            else if (_blockedSettingLayouts.TryGetValue(setting, out bool layoutBlocked) && layoutBlocked != blocked)
+                GUIUtility.ExitGUI();
+
             var contentColor = GUI.contentColor;
             var guiEnabled = GUI.enabled;
-            bool povLocked = setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config);
             try
             {
-                if (setting.ReadOnly == true || povLocked)
+                if (blocked)
                 {
                     GUI.contentColor = Palette.ReadOnlyText;
-                    if (setting is ExternalSettingEntry || povLocked) GUI.enabled = false;
+                    GUI.enabled = false;
                 }
 
                 GUILayout.BeginHorizontal(GUILayout.MaxWidth(SettingsListColumnWidth));
@@ -542,7 +568,7 @@ namespace ConfigurationManager
                 {
                     DrawSettingName(setting);
                     // A custom drawer receives ConfigEntryBase directly and can bypass SetValue.
-                    if (povLocked)
+                    if (blocked)
                     {
                         object lockedValue = setting.Get();
                         GUIContent lockedContent = lockedValue is KeyboardShortcut lockedShortcut
@@ -564,6 +590,7 @@ namespace ConfigurationManager
                 {
                     LogInfo($"Incorrect input: {setting.PluginInfo.Name} - {setting.Category} - {setting.DispName}");
                 }
+                catch (ExitGUIException) { throw; }
                 catch (Exception ex)
                 {
                     Logger.Log(LogLevel.Error, $"Failed to draw setting {setting.PluginInfo.Name} - {setting.Category} - {setting.DispName}:\n{ex}");
@@ -579,7 +606,7 @@ namespace ConfigurationManager
             }
             finally
             {
-                if (povLocked || !Utilities.ComboBox.IsShown()) GUI.enabled = guiEnabled;
+                if (blocked || !Utilities.ComboBox.IsShown()) GUI.enabled = guiEnabled;
                 GUI.contentColor = contentColor;
             }
         }
@@ -654,10 +681,35 @@ namespace ConfigurationManager
             SettingFieldDrawer.ClearCache();
             SettingSearcher.CollectSettings(out var results, out var modsWithoutSettings);
 
-            _modsWithoutSettings = string.Join(", ", modsWithoutSettings.Select(x => x.TrimStart('!')).OrderBy(x => x).ToArray());
+            _pluginsWithoutSettings = modsWithoutSettings;
             _allSettings = results.ToList();
+            _attributeSettings.Clear();
+            _nextAttributeRefresh = 0;
+            foreach (SettingEntryBase entry in _allSettings)
+                if (entry is ConfigSettingEntry config)
+                    _attributeSettings.Add(config);
 
             BuildFilteredSettingList();
+        }
+
+        private void RefreshDynamicSettingAttributes(int frame)
+        {
+            // Include initially static/untagged entries: a later description can add
+            // live flags. Stable sources need only reference checks, not reflection.
+            int count = Math.Min(64, _attributeSettings.Count);
+            for (int index = 0; index < count; index++)
+            {
+                if (_nextAttributeRefresh >= _attributeSettings.Count) _nextAttributeRefresh = 0;
+                RefreshSettingAttributes(_attributeSettings[_nextAttributeRefresh++], frame);
+            }
+        }
+
+        private void RefreshSettingAttributes(SettingEntryBase setting, int frame)
+        {
+            setting.RefreshDisplayAttributes(frame);
+            if (setting.ConsumeVisibilityChange()) _settingsFilterDirty = true;
+            if (setting.Browsable == false || setting.ReadOnly == true)
+                SettingFieldDrawer.CancelSettingEditing(setting);
         }
 
         public bool IsSearching => SearchString.Length > 1;
@@ -665,7 +717,22 @@ namespace ConfigurationManager
         public void BuildFilteredSettingList()
         {
             SettingFieldDrawer.CancelKeyboardShortcutCapture();
-            IEnumerable<SettingEntryBase> results = _allSettings;
+            _settingsFilterDirty = true;
+        }
+
+        private void RebuildFilteredSettingList()
+        {
+            _settingsFilterDirty = false;
+            // A caller can recollect settings during a mouse event. Retain the old
+            // rows' Layout state until this safe point actually replaces their list.
+            _blockedSettingLayouts.Clear();
+            IEnumerable<SettingEntryBase> results = _allSettings.Where(setting => setting.Browsable != false);
+            _modsWithoutSettings = string.Join(", ", _pluginsWithoutSettings.Concat(_allSettings
+                    .Where(setting => setting.PluginInfo != null)
+                    .GroupBy(setting => setting.PluginInfo)
+                    .Where(group => group.All(setting => setting.Browsable == false))
+                    .Select(group => group.Key.Name))
+                .Select(name => name.TrimStart(new[] { '!' })).Distinct().OrderBy(name => name));
             var categoryOrders = _allSettings
                 .Where(setting => setting.PluginInfo != null)
                 .GroupBy(setting => Tuple.Create(setting.PluginInfo.GUID, setting.Category))

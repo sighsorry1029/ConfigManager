@@ -22,7 +22,7 @@ namespace ConfigurationManager
     {
         public const string GUID = "sighsorry.ConfigManager";
         public const string pluginName = "ConfigManager";
-        public const string ModVersion = "1.0.8";
+        public const string ModVersion = "1.0.9";
         public const string Version = ModVersion;
 
         internal static ConfigurationManager instance;
@@ -335,6 +335,8 @@ namespace ConfigurationManager
             _configSettingWindow = null;
             _allSettings = null;
             _filteredSetings.Clear();
+            _attributeSettings.Clear();
+            _blockedSettingLayouts.Clear();
             SettingFieldDrawer.Release();
             _fieldDrawer = null;
             instance = null;
@@ -372,7 +374,11 @@ namespace ConfigurationManager
                 BuildSettingList();
 
             if (DisplayingWindow)
+            {
+                RefreshDynamicSettingAttributes(Time.frameCount);
+                if (_configSettingWindow?.IsOpen == true) _configSettingWindow.RefreshEditingState();
                 SetUnlockCursor(0, true);
+            }
 
             // Recording owns input for the whole frame, including the frame that
             // completes or cancels it. F1 must not also close the manager.
