@@ -22,7 +22,7 @@ namespace ConfigurationManager
     {
         public const string GUID = "sighsorry.ConfigManager";
         public const string pluginName = "ConfigManager";
-        public const string ModVersion = "1.0.9";
+        public const string ModVersion = "1.1.0";
         public const string Version = ModVersion;
 
         internal static ConfigurationManager instance;
@@ -567,7 +567,15 @@ namespace ConfigurationManager
             {
                 public string ID;
                 public string Name;
-                public List<SettingEntryBase> Settings;
+                public readonly List<SettingEntryBase> Settings;
+                public readonly Dictionary<int, int> GridStarts;
+
+                public PluginSettingsGroupData(List<SettingEntryBase> settings)
+                {
+                    Settings = settings;
+                    GridStarts = FindSettingGrids(settings);
+                }
+
                 public bool Collapsed;
                 public bool Selected
                 {

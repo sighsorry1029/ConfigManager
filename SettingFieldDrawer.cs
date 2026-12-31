@@ -363,7 +363,7 @@ namespace ConfigurationManager
             // Window hotkeys/disable can run outside OnGUI.
             internal bool FinishOnWindowClose(out string committed) => Finish(out committed, releaseFocus: false);
 
-            internal bool Draw(string actual, GUIStyle style, float width, out string committed)
+            internal bool Draw(string actual, GUIStyle style, bool fillWidth, out string committed)
             {
                 lastDrawnWindowEvent = windowEventRevision;
                 bool focusedBefore = GUI.GetNameOfFocusedControl() == controlName;
@@ -373,7 +373,7 @@ namespace ConfigurationManager
                     !fieldScreenRect.Contains(windowMouseScreenPosition);
 
                 GUI.SetNextControlName(controlName);
-                string typed = GUILayout.TextField(DisplayText(actual), style, GUILayout.Width(width));
+                string typed = GUILayout.TextField(DisplayText(actual), style, fillWidth ? GUILayout.ExpandWidth(true) : GUILayout.Width(50f));
                 bool focused = GUI.GetNameOfFocusedControl() == controlName;
                 if (Event.current.type == EventType.Repaint)
                 {
@@ -425,15 +425,28 @@ namespace ConfigurationManager
             ActiveRangeTextEditors.Remove(setting);
         }
 
+        internal static bool TryParseNumericText(SettingEntryBase setting, string text, out object parsed)
+        {
+            var range = setting.AcceptableValueRange;
+            if (range.Key != null)
+                return TryParseRangeText(text, range.Key, range.Value, setting.SettingType, out parsed);
+
+            // Grid fields can have custom validation without exposing slider endpoints.
+            parsed = null;
+            if (!setting.IsGridNumber || !float.TryParse(text?.Replace(',', '.'), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out float number) || float.IsInfinity(number) || float.IsNaN(number) ||
+                ((ConfigSettingEntry)setting).Entry.Description.AcceptableValues?.IsValid(number) == false)
+                return false;
+            parsed = number;
+            return true;
+        }
+
         private static void ApplyPendingRangeText(SettingEntryBase setting, string text)
         {
-            if (text == null || !CanEditSetting(setting) || setting.AcceptableValueRange.Key == null)
-                return;
+            if (text == null || !CanEditSetting(setting)) return;
             try
             {
-                float min = (float)Convert.ToDouble(setting.AcceptableValueRange.Key, CultureInfo.InvariantCulture);
-                float max = (float)Convert.ToDouble(setting.AcceptableValueRange.Value, CultureInfo.InvariantCulture);
-                if (TryParseRangeText(text, min, max, setting.SettingType, out object parsed) && !Equals(parsed, setting.Get()))
+                if (TryParseNumericText(setting, text, out object parsed) && !Equals(parsed, setting.Get()))
                     setting.Set(parsed); // Preserve PoV, read-only and external owner write checks.
             }
             catch (Exception ex)
@@ -480,14 +493,65 @@ namespace ConfigurationManager
             }
         }
 
-        internal static bool TryParseRangeText(string text, float minimum, float maximum, Type settingType, out object value)
+        private static bool IsIntegralRange(Type settingType)
+        {
+            TypeCode code = Type.GetTypeCode(settingType);
+            return !settingType.IsEnum && code >= TypeCode.SByte && code <= TypeCode.UInt64;
+        }
+
+        internal static bool RequiresExactRangeText(Type settingType, object minimum, object maximum)
+        {
+            // Every integer through 2^24 (inclusive) can be represented by the IMGUI float slider.
+            const decimal largestConsecutiveInteger = 16777216m;
+            return IsIntegralRange(settingType) &&
+                (Convert.ToDecimal(minimum, CultureInfo.InvariantCulture) < -largestConsecutiveInteger ||
+                 Convert.ToDecimal(maximum, CultureInfo.InvariantCulture) > largestConsecutiveInteger);
+        }
+
+        internal static bool TryGetRangeSliderValue(float current, float result, float minimum, float maximum,
+            Type settingType, out object value)
         {
             value = null;
-            if (!float.TryParse(text?.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out float number) ||
-                float.IsNaN(number) || float.IsInfinity(number)) return false;
+            if (result == current || float.IsNaN(result) || float.IsInfinity(result)) return false;
+            if (IsIntegralRange(settingType))
+            {
+                // Rounding via float multiplication by 1000 can change even a representable integer.
+                float integer = Mathf.Round(result);
+                if (integer == current) return false;
+                value = Convert.ChangeType(integer, settingType, CultureInfo.InvariantCulture);
+                return true;
+            }
+            if (Math.Abs(result - current) < Mathf.Abs(maximum - minimum) / Math.Pow(10, NumericPrecision + 2)) return false;
+            value = Convert.ChangeType(Utilities.Utils.RoundWithPrecision(result, NumericPrecision), settingType, CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        internal static bool TryParseRangeText(string text, object minimum, object maximum, Type settingType, out object value)
+        {
+            value = null;
+            text = text?.Replace(',', '.');
             try
             {
-                float rounded = Utilities.Utils.RoundWithPrecision(Mathf.Clamp(number, minimum, maximum), NumericPrecision);
+                if (IsIntegralRange(settingType))
+                {
+                    // Decimal can represent every signed and unsigned 64-bit integer exactly.
+                    if (!decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal number))
+                    {
+                        // A formerly accepted exponent such as 1e30 exceeds every integral range.
+                        // Use only its sign; clamp below against the original typed endpoints.
+                        if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float large) ||
+                            float.IsNaN(large) || float.IsInfinity(large) || Math.Abs((double)large) < (double)decimal.MaxValue) return false;
+                        number = large < 0f ? decimal.MinValue : decimal.MaxValue;
+                    }
+                    decimal clamped = Math.Max(Convert.ToDecimal(minimum, CultureInfo.InvariantCulture),
+                        Math.Min(Convert.ToDecimal(maximum, CultureInfo.InvariantCulture), number));
+                    value = Convert.ChangeType(decimal.Round(clamped, NumericPrecision), settingType, CultureInfo.InvariantCulture);
+                    return true;
+                }
+                if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float real) ||
+                    float.IsNaN(real) || float.IsInfinity(real)) return false;
+                float rounded = Utilities.Utils.RoundWithPrecision(Mathf.Clamp(real, Convert.ToSingle(minimum, CultureInfo.InvariantCulture),
+                    Convert.ToSingle(maximum, CultureInfo.InvariantCulture)), NumericPrecision);
                 if (float.IsNaN(rounded) || float.IsInfinity(rounded)) return false;
                 value = Convert.ChangeType(rounded, settingType, CultureInfo.InvariantCulture);
                 return true;
@@ -532,7 +596,7 @@ namespace ConfigurationManager
 
                 if (setting is ExternalSettingEntry external && external.UsesInlineNumericEditor)
                     DrawExternalNumericField(external);
-                else if (setting.AcceptableValueRange.Key != null)
+                else if (setting.AcceptableValueRange.Key != null || setting.IsGridNumber)
                     DrawRangeField(setting);
                 else if (setting.AcceptableValues != null)
                     DrawListField(setting);
@@ -990,44 +1054,55 @@ namespace ConfigurationManager
         private static void DrawRangeField(SettingEntryBase setting)
         {
             var value = setting.Get();
-            var converted = (float)Convert.ToDouble(value, CultureInfo.InvariantCulture);
-            var leftValue = (float)Convert.ToDouble(setting.AcceptableValueRange.Key, CultureInfo.InvariantCulture);
-            var rightValue = (float)Convert.ToDouble(setting.AcceptableValueRange.Value, CultureInfo.InvariantCulture);
+            var range = setting.AcceptableValueRange;
+            bool exactTextOnly = setting.IsGridNumber || RequiresExactRangeText(setting.SettingType, range.Key, range.Value);
 
             float height = GetTextStyle(setting).CalcHeight(new GUIContent(value.ToString()), 100f);
             GUILayout.BeginHorizontal(GUILayout.Height(height));
 
             try
             {
-                float result = DrawCenteredHorizontalSlider(converted, leftValue, rightValue, height);
-
-                if (Math.Abs(result - converted) >= Mathf.Abs(rightValue - leftValue) / Math.Pow(10, NumericPrecision + 2))
+                if (!exactTextOnly)
                 {
-                    CancelRangeTextEdit(setting);
-                    var newValue = Convert.ChangeType(Utilities.Utils.RoundWithPrecision(result, NumericPrecision), setting.SettingType, CultureInfo.InvariantCulture);
-                    setting.Set(newValue);
-                    value = setting.Get();
+                    float current = Convert.ToSingle(value, CultureInfo.InvariantCulture);
+                    float minimum = Convert.ToSingle(range.Key, CultureInfo.InvariantCulture);
+                    float maximum = Convert.ToSingle(range.Value, CultureInfo.InvariantCulture);
+                    float result = DrawCenteredHorizontalSlider(current, minimum, maximum, height);
+                    if (TryGetRangeSliderValue(current, result, minimum, maximum, setting.SettingType, out object newValue))
+                    {
+                        CancelRangeTextEdit(setting);
+                        setting.Set(newValue);
+                        value = setting.Get();
+                    }
+                    if (setting.ShowRangeAsPercent == true)
+                    {
+                        DrawCenteredLabel($"{Mathf.Abs(result - minimum) / Mathf.Abs(maximum - minimum):P0}", GetLabelStyle(setting));
+                        return;
+                    }
                 }
 
+                string strVal = Convert.ToString(value, CultureInfo.InvariantCulture);
+                RangeTextEditor editor = GetRangeTextEditor(setting);
+                if (editor.Draw(strVal, GetTextStyle(setting), exactTextOnly, out string text))
+                    ApplyPendingRangeText(setting, text);
+                if (editor.IsEditing) ActiveRangeTextEditors.Add(setting);
+                else ActiveRangeTextEditors.Remove(setting);
                 if (setting.ShowRangeAsPercent == true)
-                {
-                    DrawCenteredLabel($"{Mathf.Abs(result - leftValue) / Mathf.Abs(rightValue - leftValue):P0}", GetLabelStyle(setting));
-                }
-                else
-                {
-                    // Preserve the exact displayed source until a changed edit is committed.
-                    string strVal = Convert.ToString(value, CultureInfo.InvariantCulture);
-                    RangeTextEditor editor = GetRangeTextEditor(setting);
-                    if (editor.Draw(strVal, GetTextStyle(setting), 50f, out string text))
-                        ApplyPendingRangeText(setting, text);
-                    if (editor.IsEditing) ActiveRangeTextEditors.Add(setting);
-                    else ActiveRangeTextEditors.Remove(setting);
-                }
+                    DrawExactRangePercent(range, value, GetLabelStyle(setting));
             }
             finally
             {
                 GUILayout.EndHorizontal();
             }
+        }
+
+        internal static void DrawExactRangePercent(KeyValuePair<object, object> range, object value, GUIStyle labelStyle)
+        {
+            decimal minimum = Convert.ToDecimal(range.Key, CultureInfo.InvariantCulture);
+            decimal maximum = Convert.ToDecimal(range.Value, CultureInfo.InvariantCulture);
+            decimal current = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
+            decimal fraction = maximum == minimum ? 0m : (current - minimum) / (maximum - minimum);
+            DrawCenteredLabel(fraction.ToString("P0"), labelStyle);
         }
 
         private static float DrawCenteredHorizontalSlider(float converted, float leftValue, float rightValue, float height)

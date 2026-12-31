@@ -1,3 +1,13 @@
+## 1.1.0
+
+### Added
+* Mods can pair numeric settings in two columns. CreatureManager 1.5.0 uses this layout to compare Global and Boss stats side by side.
+* Each value keeps its own Edit and Reset controls and write permissions. Narrow windows and filtered or incomplete groups show individual settings.
+* Mod authors can opt in for float settings without range limits using `GridGroup`, `GridRows`, `GridColumn` and `GridRow`.
+
+### Fixed
+* Integer sliders now round to the nearest whole number. Ranges beyond the slider’s exact precision use text input in both the list and the edit window, preserving large values such as `16777217`.
+
 ## 1.0.9
 
 ### Added

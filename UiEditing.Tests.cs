@@ -92,8 +92,11 @@ namespace ConfigurationManager.Tests
             foreach (string culture in new[] { "en-US", "de-DE", "ko-KR" })
                 Case("range parsing and partial input under " + culture,
                     () => RangeParsing(culture), failures, ref passed);
+            Case("integer slider boundaries and exact whole numbers", IntegerSliderBoundaries, failures, ref passed);
+            Case("wide integer edits commit in the list and stage in the dialog", WideIntegerRangeSubmission, failures, ref passed);
             Case("range buffer preserves unmodified values and submits changes once", RangeBufferSubmission, failures, ref passed);
             Case("range dialog stages values until Apply and discards hidden input", RangeDialogSubmission, failures, ref passed);
+            Case("paired float settings preserve order, filtering and write guards", GridSettings, failures, ref passed);
             Case("range submission uses real ConfigEntry guards and avoids duplicate callbacks", RangeWriteGuards, failures, ref passed);
             Case("range close detaches pending values before reentrant setting callbacks", RangeReentrantSubmission, failures, ref passed);
             Console.WriteLine("UiEditing: " + passed + " cases passed");
@@ -738,6 +741,15 @@ namespace ConfigurationManager.Tests
                 AssertRange("1,25", -10, 10, typeof(float), 1.25f);
                 AssertRange("1.25", -10, 10, typeof(float), 1.25f);
                 AssertRange("1e2", 0, 200, typeof(int), 100);
+                AssertRange("2.5", 0, 10, typeof(int), 2);
+                AssertRange("3,5", 0, 10, typeof(int), 4);
+                AssertRange("16777217", 0, int.MaxValue, typeof(int), 16777217);
+                AssertRange("-2147483649", int.MinValue, int.MaxValue, typeof(int), int.MinValue);
+                AssertRange("4294967295", 0u, uint.MaxValue, typeof(uint), uint.MaxValue);
+                AssertRange("-9223372036854775807", long.MinValue, long.MaxValue, typeof(long), long.MinValue + 1);
+                AssertRange("18446744073709551615", 0ul, ulong.MaxValue, typeof(ulong), ulong.MaxValue);
+                AssertRange("1e30", 0ul, ulong.MaxValue, typeof(ulong), ulong.MaxValue);
+                AssertRange("-1e30", int.MinValue, int.MaxValue, typeof(int), int.MinValue);
                 AssertRange("1.23456", 0, 10, typeof(float), 1.235f);
                 foreach (string invalid in new[] { null, "", " ", "-", ".", "-.", "abc", "1x2", "NaN", "Infinity", "-Infinity", "1e100" })
                     AssertRangeRejected(invalid, -100, 100, typeof(float));
@@ -1292,7 +1304,7 @@ namespace ConfigurationManager.Tests
             });
         }
 
-        private static void AssertRange(string text, float min, float max, Type type, object expected)
+        private static void AssertRange(string text, object min, object max, Type type, object expected)
         {
             object[] arguments = { text, min, max, type, null };
             Check((bool)_parseRange.Invoke(null, arguments), "completed range value parses: " + text);
@@ -1300,11 +1312,49 @@ namespace ConfigurationManager.Tests
                 "range parsing preserves target type and clamp/round policy: " + text);
         }
 
-        private static void AssertRangeRejected(string text, float min, float max, Type type)
+        private static void AssertRangeRejected(string text, object min, object max, Type type)
         {
             object[] arguments = { text, min, max, type, null };
             Check(!(bool)_parseRange.Invoke(null, arguments) && arguments[4] == null,
                 "incomplete, malformed or unrepresentable text does not produce a value: " + (text ?? "<null>"));
+        }
+
+        private static void IntegerSliderBoundaries()
+        {
+            const int lastConsecutive = 1 << 24;
+            bool TextOnly(Type type, object min, object max) =>
+                (bool)DrawerCall("RequiresExactRangeText", type, min, max);
+            Check(!TextOnly(typeof(int), -lastConsecutive, lastConsecutive) &&
+                !TextOnly(typeof(byte), byte.MinValue, byte.MaxValue),
+                "ranges whose integers are exactly representable keep the slider");
+            Check(TextOnly(typeof(int), -lastConsecutive - 1, 0) &&
+                TextOnly(typeof(uint), 0u, (uint)lastConsecutive + 1u) &&
+                TextOnly(typeof(long), long.MaxValue - 1, long.MaxValue),
+                "crossing either precision boundary or using adjacent large bounds needs exact text");
+            Check(!TextOnly(typeof(float), 0f, 1e8f), "floating-point settings keep their existing slider");
+            object[] movement = { 0f, (float)(lastConsecutive - 1), 0f, (float)lastConsecutive, typeof(int), null };
+            Check((bool)DrawerCall("TryGetRangeSliderValue", movement) && Equals(movement[5], lastConsecutive - 1),
+                "a representable integer stays exact after moving a slider near its upper limit");
+            movement[0] = movement[1];
+            Check(!(bool)DrawerCall("TryGetRangeSliderValue", movement), "drawing an unchanged slider does not propose a write");
+        }
+
+        private static void WideIntegerRangeSubmission()
+        {
+            object setting = NewBoundedSetting("wide-coins", 10, 0, int.MaxValue, out object entry);
+            TrackPendingRange(setting, "10", "16777217");
+            DrawerCall("FinishPendingRangeTextEditors");
+            Check(Equals(EntryValue(entry), 16777217), "submitting the main-window buffer preserves a large odd integer");
+            DrawerCall("ApplyPendingRangeText", setting, "2147483648");
+            Check(Equals(EntryValue(entry), int.MaxValue), "the list clamps to the exact upper bound of the ConfigEntry");
+
+            object window = ExternalSettingsTests.CreateManagedEditor(setting);
+            DialogCall(window, "InitializeWindow");
+            DialogCall(window, "ApplyRangeText", "2147483646");
+            Check(Equals(DialogDraft(window), int.MaxValue - 1) && Equals(EntryValue(entry), int.MaxValue),
+                "the dialog stages a distinct adjacent integer without writing the ConfigEntry");
+            DialogCall(window, "ApplySettingValue");
+            Check(Equals(EntryValue(entry), int.MaxValue - 1), "explicit Apply commits the exact staged integer");
         }
 
         private static void RangeBufferSubmission()
@@ -1347,6 +1397,59 @@ namespace ConfigurationManager.Tests
             Check((float)configEntry.GetType().GetProperty("Value").GetValue(configEntry) == 25f &&
                 string.IsNullOrEmpty((string)windowType.GetField("errorOnSetting", Instance).GetValue(window)),
                 "explicit Apply saves the staged value and cannot resurrect discarded text");
+        }
+
+        private static class GridTags
+        {
+            public sealed class ConfigurationManagerAttributes
+            {
+                public string GridGroup = "Pair";
+                public int GridRows = 2;
+                public string GridColumn { get; set; }
+                public string GridRow { get; set; }
+            }
+        }
+
+        private static void GridSettings()
+        {
+            var config = NewConfig(Path.Combine(_suiteRoot, "grid.cfg"));
+            var bind = _bindString.GetGenericMethodDefinition().MakeGenericMethod(typeof(float));
+            object Cell(string column, string row)
+            {
+                var tag = new GridTags.ConfigurationManagerAttributes { GridColumn = column, GridRow = row };
+                object description = Activator.CreateInstance(_configType.Assembly.GetType("BepInEx.Configuration.ConfigDescription", true),
+                    "Grid test", null, new object[] { tag });
+                object entry = bind.Invoke(config, new[] { Activator.CreateInstance(_definitionType, "Grid", column + row), 1f, description });
+                return Activator.CreateInstance(_assembly.GetType("ConfigurationManager.ConfigSettingEntry", true), entry, null);
+            }
+            var find = _assembly.GetType("ConfigurationManager.ConfigurationManager", true).GetMethod("FindSettingGrids", Static);
+            Dictionary<int, int> Plan(params object[] items)
+            {
+                var list = (IList)Activator.CreateInstance(find.GetParameters()[0].ParameterType);
+                foreach (object item in items) list.Add(item);
+                var plan = (Dictionary<int, int>)find.Invoke(null, new object[] { list });
+                Check(list.Cast<object>().SequenceEqual(items), "layout must preserve flat setting order");
+                return plan;
+            }
+
+            object a = Cell("Global", "Damage"), b = Cell("Global", "Health");
+            object c = Cell("Boss", "Damage"), d = Cell("Boss", "Health");
+            object plain = NewRangeSetting("not-in-grid", out _);
+            var full = Plan(plain, a, b, c, d, plain);
+            Check(full.Count == 1 && full[1] == 2, "only the paired fields occupy a grid");
+            Check(Plan(a, b, c) == null && Plan(a, c) == null && Plan(a, b, d, c) == null &&
+                Plan(a, a, c, c) == null && Plan(a, b, plain, c, d) == null,
+                "incomplete, ambiguous or interrupted grids must use ordinary rows");
+
+            var entry = a.GetType().GetProperty("Entry", Instance).GetValue(a);
+            float Current() => (float)entry.GetType().GetProperty("Value").GetValue(entry);
+            DrawerCall("ApplyPendingRangeText", a, "0,12345");
+            DrawerCall("ApplyPendingRangeText", a, "-");
+            DrawerCall("ApplyPendingRangeText", a, "NaN");
+            Check(Current() == 0.12345f, "free text keeps precision and rejects unfinished and non-finite input");
+            a.GetType().GetProperty("ReadOnly", Instance).SetValue(a, true);
+            DrawerCall("ApplyPendingRangeText", a, "5");
+            Check(Current() == 0.12345f, "locked cells cannot commit a pending edit");
         }
 
         private static void RangeWriteGuards()
@@ -1423,16 +1526,19 @@ namespace ConfigurationManager.Tests
             }
         }
 
-        private static object NewRangeSetting(string key, out object configEntry, params object[] tags)
+        private static object NewRangeSetting(string key, out object configEntry, params object[] tags) =>
+            NewBoundedSetting(key, 10f, 10f, 60f, out configEntry, tags);
+
+        private static object NewBoundedSetting<T>(string key, T initial, T minimum, T maximum, out object configEntry, params object[] tags)
         {
             Assembly bepinex = _configType.Assembly;
             object config = NewConfig(Path.Combine(_suiteRoot, key + ".cfg"));
-            Type rangeType = bepinex.GetType("BepInEx.Configuration.AcceptableValueRange`1", true).MakeGenericType(typeof(float));
-            object range = Activator.CreateInstance(rangeType, 10f, 60f);
+            Type rangeType = bepinex.GetType("BepInEx.Configuration.AcceptableValueRange`1", true).MakeGenericType(typeof(T));
+            object range = Activator.CreateInstance(rangeType, minimum, maximum);
             object description = Activator.CreateInstance(bepinex.GetType("BepInEx.Configuration.ConfigDescription", true),
                 "Range test", range, tags);
-            MethodInfo bind = _bindString.GetGenericMethodDefinition().MakeGenericMethod(typeof(float));
-            configEntry = bind.Invoke(config, new[] { Activator.CreateInstance(_definitionType, "Range", key), 10f, description });
+            MethodInfo bind = _bindString.GetGenericMethodDefinition().MakeGenericMethod(typeof(T));
+            configEntry = bind.Invoke(config, new[] { Activator.CreateInstance(_definitionType, "Range", key), initial, description });
             return Activator.CreateInstance(_assembly.GetType("ConfigurationManager.ConfigSettingEntry", true), configEntry, null);
         }
 

@@ -34,6 +34,9 @@ namespace ConfigurationManager
         private List<string> _pluginsWithoutSettings = new List<string>();
         private int _nextAttributeRefresh;
         private bool _settingsFilterDirty;
+        private const float GridGap = 16f;
+        private float _gridLabelWidth;
+        private float _gridCellWidth;
 
         internal string _selectedCategory;
         internal string _selectedPlugin;
@@ -532,7 +535,18 @@ namespace ConfigurationManager
                 GUILayout.BeginVertical(GetCategoryBackgroundStyle());
                 try
                 {
-                    category.Settings.Do(DrawSingleSetting);
+                    if (category.GridStarts != null && Event.current.type == EventType.Layout)
+                        CalculateGridWidths();
+                    var settings = category.Settings;
+                    for (int i = 0; i < settings.Count; i++)
+                    {
+                        if (_gridCellWidth > 0 && category.GridStarts != null && category.GridStarts.TryGetValue(i, out int rows))
+                        {
+                            DrawSettingGrid(settings, i, rows);
+                            i += 2 * rows - 1;
+                        }
+                        else DrawSingleSetting(settings[i]);
+                    }
                 }
                 finally
                 {
@@ -543,7 +557,78 @@ namespace ConfigurationManager
             GUI.backgroundColor = backgroundColor;
         }
 
-        private void DrawSingleSetting(SettingEntryBase setting)
+        // Build once after filtering. Missing cells, duplicate rows and incompatible
+        // editors all fall back to the original flat list, including search results.
+        internal static Dictionary<int, int> FindSettingGrids(List<SettingEntryBase> settings)
+        {
+            Dictionary<int, int> starts = null;
+            for (int i = 0; i < settings.Count; i++)
+            {
+                var first = settings[i];
+                if (!first.IsGridNumber) continue;
+                int end = i + 1;
+                while (end < settings.Count && settings[end].GridGroup == first.GridGroup) end++;
+                int rows = first.GridRows;
+                if ((end - i) % 2 == 0 && rows == (end - i) / 2)
+                {
+                    string secondColumn = settings[i + rows].GridColumn;
+                    var labels = new HashSet<string>();
+                    bool valid = first.GridColumn != secondColumn;
+                    for (int row = 0; valid && row < rows; row++)
+                    {
+                        var a = settings[i + row];
+                        var b = settings[i + rows + row];
+                        valid = a.IsGridNumber && b.IsGridNumber && a.GridRows == rows && b.GridRows == rows &&
+                            a.GridColumn == first.GridColumn && b.GridColumn == secondColumn &&
+                            a.GridRow == b.GridRow && labels.Add(a.GridRow);
+                    }
+                    if (valid)
+                    {
+                        if (starts == null) starts = new Dictionary<int, int>();
+                        starts.Add(i, rows);
+                    }
+                }
+                i = end - 1;
+            }
+            return starts;
+        }
+
+        private void CalculateGridWidths()
+        {
+            // Use the same layout through Repaint, including while resizing.
+            float available = SettingsListColumnWidth - 64f; // scrollbar, padding and column gaps
+            _gridLabelWidth = Mathf.Min(available * 0.32f, fontSize * 14f);
+            float cellWidth = Mathf.Floor((available - _gridLabelWidth - GridGap) / 2f);
+            float buttons = GetButtonStyle().CalcSize(new GUIContent(UiText.EditText)).x +
+                            GetButtonStyle().CalcSize(new GUIContent(UiText.ResetSettingText)).x;
+            _gridCellWidth = cellWidth >= buttons + 24f + fontSize * 4f ? cellWidth : 0f;
+        }
+
+        private void DrawSettingGrid(List<SettingEntryBase> settings, int start, int rows)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(GUIContent.none, GetLabelStyleSettingName(), GUILayout.Width(_gridLabelWidth));
+            GUILayout.Label(settings[start].GridColumn, GetCategoryStyle(), GUILayout.Width(_gridCellWidth));
+            GUILayout.Space(GridGap);
+            GUILayout.FlexibleSpace();
+            GUILayout.Label(settings[start + rows].GridColumn, GetCategoryStyle(), GUILayout.Width(_gridCellWidth));
+            GUILayout.EndHorizontal();
+            for (int i = start; i < start + rows; i++)
+            {
+                GUILayout.BeginHorizontal();
+                try
+                {
+                    GUILayout.Label(settings[i].GridRow, GetLabelStyleSettingName(), GUILayout.Width(_gridLabelWidth));
+                    DrawSingleSetting(settings[i], gridCell: true);
+                    GUILayout.Space(GridGap);
+                    GUILayout.FlexibleSpace();
+                    DrawSingleSetting(settings[i + rows], gridCell: true);
+                }
+                finally { GUILayout.EndHorizontal(); }
+            }
+        }
+
+        private void DrawSingleSetting(SettingEntryBase setting, bool gridCell = false)
         {
             RefreshSettingAttributes(setting, Time.frameCount);
             bool povLocked = setting is ConfigSettingEntry config && PathOfValheimanCompatibility.IsLocked(config);
@@ -563,10 +648,10 @@ namespace ConfigurationManager
                     GUI.enabled = false;
                 }
 
-                GUILayout.BeginHorizontal(GUILayout.MaxWidth(SettingsListColumnWidth));
+                GUILayout.BeginHorizontal(gridCell ? GUILayout.Width(_gridCellWidth) : GUILayout.MaxWidth(SettingsListColumnWidth));
                 try
                 {
-                    DrawSettingName(setting);
+                    if (!gridCell) DrawSettingName(setting);
                     // A custom drawer receives ConfigEntryBase directly and can bypass SetValue.
                     if (blocked)
                     {
@@ -584,6 +669,7 @@ namespace ConfigurationManager
                     }
                     else
                         _fieldDrawer.DrawSettingValue(setting);
+                    if (gridCell) DrawEditButton(setting);
                     DrawDefaultButton(setting);
                 }
                 catch (FormatException)
@@ -620,17 +706,23 @@ namespace ConfigurationManager
 
             GUILayout.BeginHorizontal(GUILayout.Width(LeftColumnWidth), GUILayout.MaxWidth(LeftColumnWidth));
             GUILayout.Label(new GUIContent(setting.DispName.TrimStart('!'), setting.Description), GetLabelStyleSettingName(), GUILayout.ExpandWidth(true));
-            if (!(setting is ExternalSettingEntry external && external.UsesInlineNumericEditor) &&
-                GUILayout.Button(new GUIContent(UiText.EditText, setting.Description), GetButtonStyle(), GUILayout.ExpandWidth(false)))
-            {
-                // The dialog must snapshot the value after the inline edit is submitted.
-                SettingFieldDrawer.FinishPendingRangeTextEditors();
-                _configSettingWindow.EditSetting(setting);
-            }
-
+            if (!(setting is ExternalSettingEntry external && external.UsesInlineNumericEditor))
+                DrawEditButton(setting);
             GUILayout.EndHorizontal();
 
             GUI.backgroundColor = color;
+        }
+
+        private void DrawEditButton(SettingEntryBase setting)
+        {
+            var color = GUI.backgroundColor;
+            GUI.backgroundColor = Palette.Widget;
+            bool edit = GUILayout.Button(new GUIContent(UiText.EditText, setting.Description), GetButtonStyle(), GUILayout.ExpandWidth(false));
+            GUI.backgroundColor = color;
+            if (!edit) return;
+            // The dialog must snapshot the value after the inline edit is submitted.
+            SettingFieldDrawer.FinishPendingRangeTextEditors();
+            _configSettingWindow.EditSetting(setting);
         }
 
         internal static void DrawDefaultButton(SettingEntryBase setting)
@@ -790,10 +882,10 @@ namespace ConfigurationManager
                         })
                         .OrderByDescending(x => x.ExplicitOrder)
                         .ThenBy(x => x.OriginalOrder)
-                        .Select(x => new PluginSettingsData.PluginSettingsGroupData {
+                        .Select(x => new PluginSettingsData.PluginSettingsGroupData(
+                            x.Group.OrderByDescending(set => set.Order).ThenBy(set => set.DispName).ToList()) {
                             ID = $"{pluginSettings.Key.GUID}-{x.Group.Key}",
                             Name = x.Group.Key,
-                            Settings = x.Group.OrderByDescending(set => set.Order).ThenBy(set => set.DispName).ToList(),
                             Collapsed = collapsedCategoryState.TryGetValue(Tuple.Create(pluginSettings.Key.Name, x.Group.Key), out var collapsed)
                                 ? collapsed
                                 : originalCategoryOrder.Count > 20 && x.Group.All(IsDefaultValue)

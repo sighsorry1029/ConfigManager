@@ -120,6 +120,19 @@ namespace ConfigurationManager
         /// </summary>
         public int CategoryOrder { get; protected set; }
 
+        // Optional ConfigurationManagerAttributes metadata. In normal setting order,
+        // supply all rows of the first column, then the matching rows of the second.
+        public string GridGroup { get; private set; }
+        public int GridRows { get; private set; }
+        public string GridColumn { get; private set; }
+        public string GridRow { get; private set; }
+
+        internal bool IsGridNumber => !string.IsNullOrWhiteSpace(GridGroup) && GridRows > 0 &&
+            !string.IsNullOrWhiteSpace(GridColumn) && !string.IsNullOrWhiteSpace(GridRow) &&
+            this is ConfigSettingEntry && SettingType == typeof(float) && !HideSettingName &&
+            CustomDrawer == null && CustomHotkeyDrawer == null && AcceptableValues == null &&
+            AcceptableValueRange.Key == null && ShowRangeAsPercent != true;
+
         /// <summary>
         /// Get the value of this setting
         /// </summary>

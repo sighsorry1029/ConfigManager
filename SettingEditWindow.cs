@@ -345,7 +345,7 @@ namespace ConfigurationManager
                 dummyCustomDrawerConfigEntry.BoxedValue = newSetting.Get();
             }
 
-            if (setting.AcceptableValueRange.Key != null)
+            if (setting.AcceptableValueRange.Key != null || setting.IsGridNumber)
                 drawerFunction = DrawRangeField;
             else if (setting.AcceptableValues != null && setting.AcceptableValues.Length > 0 && setting.SettingType.IsInstanceOfType(setting.AcceptableValues.FirstOrDefault(x => x != null)))
                 SetAcceptableValuesDrawer();
@@ -508,10 +508,7 @@ namespace ConfigurationManager
 
         private void ApplyRangeText(string text)
         {
-            if (!CanEditSetting() || setting.AcceptableValueRange.Key == null) return;
-            float min = (float)Convert.ToDouble(setting.AcceptableValueRange.Key, CultureInfo.InvariantCulture);
-            float max = (float)Convert.ToDouble(setting.AcceptableValueRange.Value, CultureInfo.InvariantCulture);
-            if (SettingFieldDrawer.TryParseRangeText(text, min, max, setting.SettingType, out object parsed))
+            if (CanEditSetting() && SettingFieldDrawer.TryParseNumericText(setting, text, out object parsed))
                 valueToSet = parsed;
         }
 
@@ -929,40 +926,46 @@ namespace ConfigurationManager
         private void DrawRangeField()
         {
             var value = valueToSet;
-            var converted = (float)Convert.ToDouble(value, CultureInfo.InvariantCulture);
-            var leftValue = (float)Convert.ToDouble(setting.AcceptableValueRange.Key, CultureInfo.InvariantCulture);
-            var rightValue = (float)Convert.ToDouble(setting.AcceptableValueRange.Value, CultureInfo.InvariantCulture);
+            var range = setting.AcceptableValueRange;
+            bool exactTextOnly = setting.IsGridNumber || SettingFieldDrawer.RequiresExactRangeText(setting.SettingType, range.Key, range.Value);
 
             float height = GetTextStyle(setting).CalcHeight(new GUIContent(value.ToString()), 100f);
 
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(UiText.RangeLabelEditWindow, GetLabelStyle(), GUILayout.ExpandWidth(false));
-            GUILayout.Label($"{leftValue} - {rightValue}", GetLabelStyleInfo(), GUILayout.ExpandWidth(true));
-            GUILayout.EndHorizontal();
+            if (range.Key != null)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label(UiText.RangeLabelEditWindow, GetLabelStyle(), GUILayout.ExpandWidth(false));
+                GUILayout.Label($"{range.Key} - {range.Value}", GetLabelStyleInfo(), GUILayout.ExpandWidth(true));
+                GUILayout.EndHorizontal();
+            }
 
             GUILayout.BeginHorizontal(GUILayout.Height(height));
 
             try
             {
-                float result = DrawCenteredHorizontalSlider(converted, leftValue, rightValue, height);
-
-                if (Math.Abs(result - converted) >= Mathf.Abs(rightValue - leftValue) / Math.Pow(10, NumericPrecision + 2))
+                if (!exactTextOnly)
                 {
-                    rangeTextEditor.Reset(releaseFocus: true);
-                    valueToSet = Convert.ChangeType(Utilities.Utils.RoundWithPrecision(result, NumericPrecision), setting.SettingType, CultureInfo.InvariantCulture);
-                    value = valueToSet;
+                    float current = Convert.ToSingle(value, CultureInfo.InvariantCulture);
+                    float minimum = Convert.ToSingle(range.Key, CultureInfo.InvariantCulture);
+                    float maximum = Convert.ToSingle(range.Value, CultureInfo.InvariantCulture);
+                    float result = DrawCenteredHorizontalSlider(current, minimum, maximum, height);
+                    if (SettingFieldDrawer.TryGetRangeSliderValue(current, result, minimum, maximum, setting.SettingType, out object newValue))
+                    {
+                        rangeTextEditor.Reset(releaseFocus: true);
+                        valueToSet = value = newValue;
+                    }
+                    if (setting.ShowRangeAsPercent == true)
+                    {
+                        SettingFieldDrawer.DrawCenteredLabel($"{Mathf.Abs(result - minimum) / Mathf.Abs(maximum - minimum):P0}", GetLabelStyle(setting));
+                        return;
+                    }
                 }
 
+                string strVal = Convert.ToString(value, CultureInfo.InvariantCulture);
+                if (rangeTextEditor.Draw(strVal, GetTextStyle(setting), exactTextOnly, out string text))
+                    ApplyRangeText(text);
                 if (setting.ShowRangeAsPercent == true)
-                {
-                    SettingFieldDrawer.DrawCenteredLabel($"{Mathf.Abs(result - leftValue) / Mathf.Abs(rightValue - leftValue):P0}", GetLabelStyle(setting));
-                }
-                else
-                {
-                    string strVal = Convert.ToString(value, CultureInfo.InvariantCulture);
-                    if (rangeTextEditor.Draw(strVal, GetTextStyle(setting), 50f, out string text))
-                        ApplyRangeText(text);
-                }
+                    SettingFieldDrawer.DrawExactRangePercent(range, valueToSet, GetLabelStyle(setting));
             }
             finally
             {
